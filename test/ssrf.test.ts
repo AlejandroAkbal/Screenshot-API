@@ -1,0 +1,147 @@
+import http from 'node:http'
+import net from 'node:net'
+import { afterEach, describe, expect, it } from 'vitest'
+import { SsrfError } from '../src/errors.js'
+import {
+  PROXY_BLOCKED_HEADER,
+  PublicDnsResolver,
+  assertPublicUrl,
+  createSafeProxy,
+  isBlockedHostname,
+  isPublicIp,
+  type SafeProxy
+} from '../src/ssrf.js'
+
+describe('SSRF validation', () => {
+  it('allows public unicast IPv4 and IPv6 addresses', () => {
+    expect(isPublicIp('1.1.1.1')).toBe(true)
+    expect(isPublicIp('93.184.216.34')).toBe(true)
+    expect(isPublicIp('2606:4700:4700::1111')).toBe(true)
+  })
+
+  it('blocks loopback, private, link-local, CGNAT, and mapped IPv6 addresses', () => {
+    const blocked = [
+      '127.0.0.1',
+      '127.255.255.254',
+      '0.0.0.0',
+      '10.0.0.1',
+      '172.16.0.1',
+      '192.168.1.1',
+      '169.254.169.254',
+      '100.64.0.1',
+      '100.127.255.254',
+      '::1',
+      '::',
+      'fc00::1',
+      'fd12:3456:789a::1',
+      'fe80::1',
+      'fe80::1%eth0',
+      '::ffff:127.0.0.1',
+      '::ffff:10.0.0.1',
+      '::ffff:169.254.169.254',
+      '::ffff:100.64.0.1'
+    ]
+
+    for (const ip of blocked) {
+      expect(isPublicIp(ip), `expected ${ip} to be blocked`).toBe(false)
+    }
+  })
+
+  it('blocks local and internal hostnames', () => {
+    const blocked = [
+      'localhost',
+      'LOCALHOST.',
+      'api.localhost',
+      'printer.local',
+      'service.internal',
+      'metadata.google.internal',
+      'router.home.arpa'
+    ]
+
+    for (const host of blocked) {
+      expect(isBlockedHostname(host), `expected ${host} to be blocked`).toBe(true)
+    }
+    expect(isBlockedHostname('example.com')).toBe(false)
+  })
+
+  it('rejects non-HTTP schemes and private IP URLs in assertPublicUrl', async () => {
+    const resolver = new PublicDnsResolver()
+    const badUrls = [
+      'file:///etc/passwd',
+      'javascript:alert(1)',
+      'ftp://example.com',
+      'http://127.0.0.1:3000/v1/status',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://100.64.0.1/',
+      'http://[::1]/',
+      'http://[::ffff:127.0.0.1]/',
+      'http://localhost/',
+      'http://db.internal/'
+    ]
+
+    for (const url of badUrls) {
+      await expect(assertPublicUrl(url, resolver, false)).rejects.toBeInstanceOf(SsrfError)
+    }
+  })
+})
+
+describe('SafeProxy', () => {
+  let proxy: SafeProxy | undefined
+
+  afterEach(async () => {
+    if (proxy) {
+      await proxy.close()
+      proxy = undefined
+    }
+  })
+
+  it('blocks HTTP proxy requests to loopback and cloud metadata IPs', async () => {
+    proxy = await createSafeProxy({ allowPrivateTargets: false })
+    const proxyUrl = new URL(proxy.url)
+
+    const status = await new Promise<{ code: number; blockedHeader: string | undefined }>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: proxyUrl.hostname,
+          port: Number(proxyUrl.port),
+          method: 'GET',
+          path: 'http://169.254.169.254/latest/meta-data/',
+          headers: { host: '169.254.169.254' }
+        },
+        (res) => {
+          res.resume()
+          resolve({
+            code: res.statusCode ?? 0,
+            blockedHeader: res.headers[PROXY_BLOCKED_HEADER] as string | undefined
+          })
+        }
+      )
+      req.on('error', reject)
+      req.end()
+    })
+
+    expect(status.code).toBe(403)
+    expect(status.blockedHeader).toBe('1')
+    expect(proxy.wasRecentlyBlocked('169.254.169.254')).toBe(true)
+  })
+
+  it('blocks HTTPS CONNECT tunnels to private and CGNAT IPs', async () => {
+    proxy = await createSafeProxy({ allowPrivateTargets: false })
+    const proxyUrl = new URL(proxy.url)
+
+    const rawResponse = await new Promise<string>((resolve, reject) => {
+      const socket = net.connect(Number(proxyUrl.port), proxyUrl.hostname, () => {
+        socket.write('CONNECT 100.64.0.1:443 HTTP/1.1\r\nHost: 100.64.0.1:443\r\n\r\n')
+      })
+      let data = ''
+      socket.on('data', (chunk) => {
+        data += chunk.toString('utf8')
+      })
+      socket.on('end', () => resolve(data))
+      socket.on('error', reject)
+    })
+
+    expect(rawResponse).toContain('403 Forbidden')
+    expect(proxy.wasRecentlyBlocked('100.64.0.1')).toBe(true)
+  })
+})

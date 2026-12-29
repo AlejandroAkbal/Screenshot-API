@@ -1,0 +1,6 @@
+minimumReleaseAge: 4320
+allowBuilds:
+  esbuild: true
+  sharp: true
+  "@browserless/goto": false
+  puppeteer: false

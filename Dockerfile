@@ -1,51 +1,52 @@
-FROM node:24-alpine
+FROM node:24-bookworm-slim AS builder
 
-ENV PORT=3000
-ENV NODE_ENV=production
 ENV CI=true
-
-# System dependencies
-RUN apk add --no-cache curl
-
-RUN npm install -g pnpm
-
-# Install chrome - https://github.com/Zenika/alpine-chrome/blob/master/Dockerfile
-RUN apk upgrade --no-cache --available \
-    && apk add --no-cache \
-      chromium \
-      chromium-swiftshader \
-      ttf-freefont \
-      font-noto-emoji \
-    && apk add --no-cache \
-      --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community \
-      font-wqy-zenhei
-
-ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
+ENV PUPPETEER_SKIP_DOWNLOAD=true
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 
+RUN corepack enable
 
-# Create app directory
 WORKDIR /app
 
-RUN chown -R node:node /app
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
 
-COPY --chown=node:node . .
-
-
-# Install dependencies
-RUN pnpm install --prod=false --frozen-lockfile
-
-
-# Build app
+COPY tsconfig.json tsconfig.build.json ./
+COPY src ./src
 RUN pnpm build
+RUN pnpm prune --prod
 
+FROM node:24-bookworm-slim AS runner
 
-# Start
+ENV PORT=3000
+ENV HOST=0.0.0.0
+ENV NODE_ENV=production
+ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
+ENV PUPPETEER_SKIP_DOWNLOAD=true
+ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+
+RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    chromium \
+    ca-certificates \
+    curl \
+    fonts-liberation \
+    fonts-noto-color-emoji \
+    fonts-wqy-zenhei \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY --from=builder --chown=node:node /app/package.json ./
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --chown=node:node public ./public
+
 USER node
 
-EXPOSE $PORT
+EXPOSE 3000
 
-HEALTHCHECK --interval=10s --timeout=5s --retries=3 CMD curl -f http://localhost:$PORT/v1/status || exit 1
+HEALTHCHECK --interval=10s --timeout=5s --retries=3 CMD curl -fsS http://localhost:${PORT}/v1/status || exit 1
 
-# WARN: use with --init (docker run --init)
-CMD [ "node", "dist/main.js" ]
+# WARN: run with --init (docker run --init) so zombie Chromium children are reaped
+CMD ["node", "dist/main.js"]

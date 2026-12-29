@@ -8,81 +8,75 @@
     Screenshot API
 </h1>
 
-A simple self-hosted API to take screenshots of websites using Puppeteer.
+A fast, self-hosted API to capture clean website previews with built-in ad, tracker, cookie-banner, and popup blocking.
 
-### Technologies
+### Architecture
 
-A [NestJS](https://nestjs.com/) wrapper around [capture-website](https://github.com/sindresorhus/capture-website).
+A lean [Fastify](https://fastify.dev/) server wrapping [microlinkhq/browserless](https://github.com/microlinkhq/browserless):
 
-Check the [package.json](package.json) for the full list of dependencies.
-
-Check the [Dockerfile](Dockerfile) to see how the image is built.
+- **Warm shared Chromium** with isolated per-request incognito contexts and automatic zero-downtime browser recycling.
+- **Built-in ad, tracker, cookie-banner, and popup blocking** via `@ghostery/adblocker-puppeteer` (EasyList, EasyPrivacy, Annoyances, HaGeZi Multi Pro), `@duckduckgo/autoconsent`, and overlay dismissal.
+- **In-flight request deduplication** (identical concurrent requests share a single capture) and **bounded concurrency** to keep memory predictable.
+- **SSRF and DNS-rebinding protection** via a built-in IP-pinning local proxy that blocks loopback, private, link-local, CGNAT, and internal targets across initial URLs, redirects, and subrequests.
 
 ### Endpoints
 
-#### GET /v1/capture
+#### `GET /v1/status`
 
-| Parameter | Type   | Default Value | Description                  |
-|-----------|--------|---------------|------------------------------|
-| url       | string |               | URL to capture               |
-| width     | number | 1024          | Viewport width               |
-| height    | number | 768           | Viewport height              |
-| scale     | number | 1             | Scale factor of the viewport |
-| timeout   | number | 15            | Timeout before giving up     |
-| delay     | number | 0             | Delay after page load        |
-| mime_type | string | webp          | jpg, png or webp             |
-| quality   | number | 0.8           | Image quality                |
+Returns `{ "status": "ok" }` with `Cache-Control: no-store`.
 
-You can view the full query parameters [here](src/dto/CaptureDTO.js).
+#### `GET /v1/capture`
 
-## Development
-
-### Installation
-
-```bash
-pnpm install
-```
+| Parameter | Type | Default | Range / Values | Description |
+| --- | --- | --- | --- | --- |
+| `url` | string | required | `http://` or `https://` | Public website URL to capture |
+| `width` | integer | `1024` | `1`–`4096` | Viewport width in pixels |
+| `height` | integer | `768` | `1`–`4096` | Viewport height in pixels |
+| `scale` | integer | `1` | `1`–`2` | Device scale factor |
+| `timeout` | integer | `15` | `1`–`60` | Timeout in seconds |
+| `delay` | integer | `0` | `0`–`5` | Extra delay after load in seconds |
+| `mime_type` | string | `webp` | `jpeg`, `png`, `webp` | Output image format |
+| `quality` | number | `0.8` | `0`–`1` | Image quality (lossy formats only) |
 
 ### Configuration
 
-```bash
-cp .env.example .env
-nano .env
-```
+Copy `.env.example` to `.env`:
 
-### Running the app
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORT` | `3000` | HTTP listen port |
+| `HOST` | `0.0.0.0` | HTTP bind host |
+| `ALLOWED_HOSTS` | `localhost` | Comma-separated CORS allowed origins |
+| `MAX_CONCURRENCY` | `4` | Maximum simultaneous Chromium tabs (`1`–`16`) |
+| `MAX_REQUESTS_PER_BROWSER` | `100` | Captures before warm-swapping Chromium (`10`–`10000`) |
+| `CACHE_CONTROL` | `public, max-age=43200, s-maxage=604800, stale-while-revalidate=86400` | `Cache-Control` header on successful captures |
+| `PUPPETEER_EXECUTABLE_PATH` | system Chromium | Path to Chromium binary |
 
-```bash
-# development
-pnpm run start
+### Docker & Automatic Updates (Watchtower)
 
-# watch mode
-pnpm run start:dev
-
-# production mode
-pnpm run start:prod
-```
-
-### Test
+Prebuilt images are published to GitHub Container Registry on every push to `main` and rebuilt weekly to refresh Chromium and adblock lists:
 
 ```bash
-# run tests
-pnpm run test
-
-# watch mode
-pnpm run test:watch
+docker run -d --init \
+  --name screenshot-api \
+  -p 3000:3000 \
+  ghcr.io/alejandroakbal/screenshot-api:latest
 ```
 
-Tests that hit the capture endpoint require Chrome. Install it with:
-
-```bash
-npx puppeteer browsers install chrome
-```
-
-## Building for production
+Or build locally:
 
 ```bash
 docker build -t screenshot-api .
+docker run --init -p 3000:3000 screenshot-api
+```
 
-docker run -p 3000:3000 screenshot-api
+### Development
+
+```bash
+pnpm install
+pnpm typecheck
+pnpm lint
+pnpm test
+pnpm build
+pnpm start
 ```
