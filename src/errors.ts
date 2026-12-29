@@ -26,6 +26,12 @@ export class UpstreamHttpError extends AppError {
   }
 }
 
+export class UpstreamNavigationError extends AppError {
+  constructor(message = 'Failed to load upstream site') {
+    super(502, message)
+  }
+}
+
 export class CaptureTimeoutError extends AppError {
   constructor(message = 'Screenshot capture timed out') {
     super(504, message)

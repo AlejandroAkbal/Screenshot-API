@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # Weekly rebuild to pick up Debian Chromium and adblock filter updates for Watchtower
+    # Weekly rebuild to pick up Debian Chromium security updates for Watchtower
     - cron: '0 4 * * 1'
   workflow_dispatch:
 

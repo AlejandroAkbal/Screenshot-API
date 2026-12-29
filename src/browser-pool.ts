@@ -2,14 +2,28 @@ import { createRequire } from 'node:module'
 import type { HTTPRequest, HTTPResponse, Page } from 'puppeteer'
 import pLimit from 'p-limit'
 import type { CaptureQuery } from './schema.js'
-import { CaptureTimeoutError, SsrfError, UpstreamHttpError } from './errors.js'
+import {
+  CaptureTimeoutError,
+  SsrfError,
+  UpstreamHttpError,
+  UpstreamNavigationError
+} from './errors.js'
 import { PROXY_BLOCKED_HEADER, type SafeProxy } from './ssrf.js'
 
 const require = createRequire(import.meta.url)
 
+interface GotoResult {
+  response?: HTTPResponse
+  device?: unknown
+  error?: unknown
+}
+
+type BrowserlessGoto = ((page: Page, opts: Record<string, unknown>) => Promise<GotoResult>) &
+  Record<string, unknown>
+
 interface BrowserlessContext {
   withPage<TArgs extends unknown[], TResult>(
-    fn: (page: Page, goto: unknown) => (...args: TArgs) => Promise<TResult>,
+    fn: (page: Page, goto: BrowserlessGoto) => (...args: TArgs) => Promise<TResult>,
     opts?: { timeout?: number }
   ): (...args: TArgs) => Promise<TResult>
   destroyContext(): Promise<void>
@@ -29,12 +43,15 @@ interface BrowserlessFactory {
 }
 
 type CreateScreenshotFactory = (opts: {
-  goto: unknown
+  goto: BrowserlessGoto
 }) => (page: Page) => (url: string, opts: Record<string, unknown>) => Promise<Buffer | Uint8Array>
 
 const createBrowserless = require('browserless') as BrowserlessFactory
 const createScreenshot = require('@browserless/screenshot') as CreateScreenshotFactory
 const CONTEXT_DESTROY_TIMEOUT_MS = 5_000
+const POST_NAVIGATION_GRACE_MS = 5_000
+// @browserless/goto allocates timeout * (2/3) * (7/8) = 7/12 to navigation; scale so navigation gets the full requested timeout.
+const GOTO_TIMEOUT_DIVISOR = 7 / 12
 
 interface BrowserSlot {
   instance: BrowserlessInstance
@@ -59,7 +76,16 @@ interface PageCaptureOutcome {
 
 function isTimeoutError(error: unknown): boolean {
   if (!(error instanceof Error)) return false
-  return error.name === 'TimeoutError' || error.message.toLowerCase().includes('timed out')
+  const msg = error.message.toLowerCase()
+  return error.name === 'TimeoutError' || msg.includes('timed out') || msg.includes('timeout')
+}
+
+function isCommittedHttpUrl(rawUrl: string): boolean {
+  return rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+}
+
+function isRenderableStatus(status: number | undefined): status is number {
+  return status !== undefined && status >= 200 && status < 300 && status !== 204 && status !== 205
 }
 
 function extractHostname(rawUrl: string): string | null {
@@ -111,7 +137,7 @@ export class BrowserPool {
     const instance = createBrowserless({
       executablePath: this.options.executablePath,
       args,
-      timeout: 60_000
+      timeout: 70_000
     })
 
     return { instance, active: 0, completed: 0, retiring: false }
@@ -193,16 +219,19 @@ export class BrowserPool {
     slot.active++
 
     const timeoutMs = params.timeout * 1000
+    const delayMs = params.delay * 1000
+    const overallTimeoutMs = timeoutMs + delayMs + POST_NAVIGATION_GRACE_MS
+    const gotoBudgetMs = Math.ceil(timeoutMs / GOTO_TIMEOUT_DIVISOR)
     let context: BrowserlessContext | undefined
 
     try {
-      context = await slot.instance.createContext({ retry: 1, timeout: timeoutMs })
+      context = await slot.instance.createContext({ retry: 1, timeout: overallTimeoutMs })
       const runShot = context.withPage(
-        (page, goto) => {
-          const take = createScreenshot({ goto })(page)
+        (page, rawGoto) => {
           return async (url: string, opts: Record<string, unknown>): Promise<PageCaptureOutcome> => {
             let mainStatus: number | undefined
             let proxyBlocked = false
+            let navFailureText: string | undefined
 
             const onResponse = (response: HTTPResponse) => {
               if (!response.request().isNavigationRequest() || response.frame() !== page.mainFrame()) {
@@ -222,7 +251,81 @@ export class BrowserPool {
               if (host && this.options.proxy.wasRecentlyBlocked(host)) {
                 proxyBlocked = true
               }
+              navFailureText = request.failure()?.errorText || navFailureText
             }
+
+            const assertNavigationCommitted = (
+              targetPage: Page,
+              status: number | undefined,
+              navError: unknown,
+              elapsedMs: number
+            ) => {
+              if (proxyBlocked) {
+                throw new SsrfError('Blocked navigation to disallowed network address')
+              }
+              if (status !== undefined && (status >= 400 || status === 204 || status === 205)) {
+                throw new UpstreamHttpError(status)
+              }
+
+              const committed = isCommittedHttpUrl(targetPage.url())
+              const timedOut = isTimeoutError(navError) || elapsedMs >= timeoutMs - 250
+
+              if (committed && isRenderableStatus(status)) {
+                if (navError && !timedOut) {
+                  const message = navError instanceof Error ? navError.message : 'Navigation failed'
+                  throw new UpstreamNavigationError(message)
+                }
+                return
+              }
+
+              if (navError && !isTimeoutError(navError)) {
+                const message = navError instanceof Error ? navError.message : 'Navigation failed'
+                throw new UpstreamNavigationError(message)
+              }
+              if (navFailureText && !(navFailureText === 'net::ERR_ABORTED' && timedOut)) {
+                throw new UpstreamNavigationError(`Navigation failed: ${navFailureText}`)
+              }
+              if (timedOut) {
+                throw new CaptureTimeoutError()
+              }
+              if (status !== undefined) {
+                throw new UpstreamHttpError(status)
+              }
+              throw new UpstreamNavigationError('Upstream site did not return a renderable page')
+            }
+
+            const wrappedGoto: BrowserlessGoto = Object.assign(
+              async (targetPage: Page, gotoOpts: Record<string, unknown>): Promise<GotoResult> => {
+                const origWaitUntilAuto = gotoOpts.waitUntilAuto as
+                  | ((p: Page, info?: { response?: HTTPResponse; timeout?: number }) => Promise<unknown>)
+                  | undefined
+
+                const navStartedAt = Date.now()
+                targetPage.setDefaultNavigationTimeout(timeoutMs)
+
+                const result = await rawGoto(targetPage, {
+                  ...gotoOpts,
+                  timeout: gotoBudgetMs,
+                  waitUntilAuto: origWaitUntilAuto
+                    ? async (p: Page, info?: { response?: HTTPResponse; timeout?: number }) => {
+                        const responseStatus = info?.response?.status() ?? mainStatus
+                        assertNavigationCommitted(p, responseStatus, undefined, Date.now() - navStartedAt)
+                        await origWaitUntilAuto(p, {
+                          ...info,
+                          timeout: Math.min(info?.timeout ?? timeoutMs, timeoutMs)
+                        })
+                      }
+                    : undefined
+                })
+
+                const finalStatus = result.response?.status() ?? mainStatus
+                assertNavigationCommitted(targetPage, finalStatus, result.error, Date.now() - navStartedAt)
+                return result
+              },
+              rawGoto
+            )
+
+            const take = createScreenshot({ goto: wrappedGoto })(page)
 
             page.on('response', onResponse)
             page.on('requestfailed', onRequestFailed)
@@ -232,10 +335,18 @@ export class BrowserPool {
               const buffer = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
               return { buffer, mainStatus, proxyBlocked }
             } catch (error) {
+              if (
+                error instanceof SsrfError ||
+                error instanceof UpstreamHttpError ||
+                error instanceof UpstreamNavigationError ||
+                error instanceof CaptureTimeoutError
+              ) {
+                throw error
+              }
               if (proxyBlocked) {
                 throw new SsrfError('Blocked navigation to disallowed network address')
               }
-              if (mainStatus !== undefined && mainStatus >= 400) {
+              if (mainStatus !== undefined && (mainStatus >= 400 || mainStatus === 204 || mainStatus === 205)) {
                 throw new UpstreamHttpError(mainStatus)
               }
               throw error
@@ -245,7 +356,7 @@ export class BrowserPool {
             }
           }
         },
-        { timeout: timeoutMs }
+        { timeout: overallTimeoutMs }
       )
 
       const screenshotOpts: Record<string, unknown> = {
@@ -266,7 +377,7 @@ export class BrowserPool {
         screenshotOpts.quality = Math.round(params.quality * 100)
       }
       if (params.delay > 0) {
-        screenshotOpts.waitForTimeout = params.delay * 1000
+        screenshotOpts.waitForTimeout = delayMs
       }
 
       const outcome = await runShot(params.url, screenshotOpts)
@@ -274,13 +385,20 @@ export class BrowserPool {
       if (outcome.proxyBlocked) {
         throw new SsrfError('Blocked navigation to disallowed network address')
       }
-      if (outcome.mainStatus !== undefined && outcome.mainStatus >= 400) {
-        throw new UpstreamHttpError(outcome.mainStatus)
+      if (!isRenderableStatus(outcome.mainStatus)) {
+        throw outcome.mainStatus !== undefined
+          ? new UpstreamHttpError(outcome.mainStatus)
+          : new UpstreamNavigationError('Upstream site did not return a renderable page')
       }
 
       return outcome.buffer
     } catch (error) {
-      if (error instanceof SsrfError || error instanceof UpstreamHttpError) {
+      if (
+        error instanceof SsrfError ||
+        error instanceof UpstreamHttpError ||
+        error instanceof UpstreamNavigationError ||
+        error instanceof CaptureTimeoutError
+      ) {
         throw error
       }
       const targetHost = extractHostname(params.url)

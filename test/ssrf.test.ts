@@ -232,4 +232,60 @@ describe('SafeProxy', () => {
       await new Promise<void>((resolve) => tunnelTarget.close(() => resolve()))
     }
   })
+
+  it('uses an attempt timeout above 250ms before failing over on slow multi-address connects', async () => {
+    // 192.0.2.1 (TEST-NET-1, RFC 5737) silently drops SYNs; with a 3000ms attempt timeout,
+    // failing over to 127.0.0.1 takes ~3s instead of aborting at Node's 250ms default.
+    const okServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('slow-connect-ok')
+    })
+    await new Promise<void>((resolve) => okServer.listen(0, '127.0.0.1', resolve))
+    const okPort = (okServer.address() as net.AddressInfo).port
+
+    class MultiAddressResolver extends PublicDnsResolver {
+      override async resolveAll() {
+        return [
+          { address: '192.0.2.1', family: 4 as const },
+          { address: '127.0.0.1', family: 4 as const }
+        ]
+      }
+    }
+
+    try {
+      proxy = await createSafeProxy({
+        allowPrivateTargets: true,
+        resolver: new MultiAddressResolver()
+      })
+      const proxyUrl = new URL(proxy.url)
+
+      const started = Date.now()
+      const body = await new Promise<string>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: proxyUrl.hostname,
+            port: Number(proxyUrl.port),
+            method: 'GET',
+            path: `http://slow-dual.test:${okPort}/`,
+            headers: { host: `slow-dual.test:${okPort}` }
+          },
+          (res) => {
+            let text = ''
+            res.on('data', (chunk) => {
+              text += chunk.toString('utf8')
+            })
+            res.on('end', () => resolve(text))
+          }
+        )
+        req.on('error', reject)
+        req.end()
+      })
+      const elapsed = Date.now() - started
+
+      expect(body).toBe('slow-connect-ok')
+      expect(elapsed).toBeGreaterThanOrEqual(1_000)
+    } finally {
+      await new Promise<void>((resolve) => okServer.close(() => resolve()))
+    }
+  }, 15_000)
 })

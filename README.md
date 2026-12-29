@@ -54,7 +54,7 @@ Copy `.env.example` to `.env`:
 
 ### Docker & Automatic Updates (Watchtower)
 
-Prebuilt images are published to GitHub Container Registry on every push to `main` and rebuilt weekly to refresh Chromium and adblock lists:
+Prebuilt images are published to GitHub Container Registry on every push to `main` and rebuilt weekly to refresh Debian Chromium:
 
 ```bash
 docker run -d --init \

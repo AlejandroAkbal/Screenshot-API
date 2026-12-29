@@ -10,6 +10,7 @@ const BLOCKED_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa', '.l
 const DNS_CACHE_TTL_MS = 10_000
 const DNS_CACHE_MAX_ENTRIES = 512
 const BLOCK_LOG_TTL_MS = 10_000
+const CONNECT_ATTEMPT_TIMEOUT_MS = 3_000
 
 export const PROXY_BLOCKED_HEADER = 'x-screenshot-proxy-blocked'
 
@@ -174,6 +175,11 @@ export async function createSafeProxy(options: {
   const resolver = options.resolver ?? new PublicDnsResolver()
   const blockedHosts = new Map<string, number>()
   const openTunnelSockets = new Set<Duplex>()
+  const upstreamAgent = new http.Agent({
+    keepAlive: false,
+    autoSelectFamily: true,
+    autoSelectFamilyAttemptTimeout: CONNECT_ATTEMPT_TIMEOUT_MS
+  })
   let closed = false
 
   const trackTunnelSocket = (socket: Duplex) => {
@@ -257,7 +263,8 @@ export async function createSafeProxy(options: {
         port,
         method: req.method,
         path: `${targetUrl.pathname}${targetUrl.search}`,
-        headers
+        headers,
+        agent: upstreamAgent
       },
       (upstreamRes) => {
         res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
@@ -329,6 +336,7 @@ export async function createSafeProxy(options: {
       port: parsed.port,
       lookup: pinnedLookup(addresses),
       autoSelectFamily: true,
+      autoSelectFamilyAttemptTimeout: CONNECT_ATTEMPT_TIMEOUT_MS,
       noDelay: true
     })
     trackTunnelSocket(upstream)
@@ -388,6 +396,7 @@ export async function createSafeProxy(options: {
           socket.destroy()
         }
         openTunnelSockets.clear()
+        upstreamAgent.destroy()
         server.closeAllConnections()
         server.close(() => resolve())
       })
