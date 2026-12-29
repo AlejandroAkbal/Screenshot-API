@@ -72,8 +72,12 @@ docker run --init -p 3000:3000 screenshot-api
 
 ### Development
 
+Install dependencies and either download Puppeteer's Chrome binary or point `PUPPETEER_EXECUTABLE_PATH` to a local Chromium installation before running the live rendering tests or starting the server:
+
 ```bash
 pnpm install
+pnpm exec puppeteer browsers install chrome
+# Or use system Chromium instead: export PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
 pnpm typecheck
 pnpm lint
 pnpm test

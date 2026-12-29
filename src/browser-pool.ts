@@ -34,6 +34,7 @@ type CreateScreenshotFactory = (opts: {
 
 const createBrowserless = require('browserless') as BrowserlessFactory
 const createScreenshot = require('@browserless/screenshot') as CreateScreenshotFactory
+const CONTEXT_DESTROY_TIMEOUT_MS = 5_000
 
 interface BrowserSlot {
   instance: BrowserlessInstance
@@ -234,6 +235,9 @@ export class BrowserPool {
               if (proxyBlocked) {
                 throw new SsrfError('Blocked navigation to disallowed network address')
               }
+              if (mainStatus !== undefined && mainStatus >= 400) {
+                throw new UpstreamHttpError(mainStatus)
+              }
               throw error
             } finally {
               page.off('response', onResponse)
@@ -288,12 +292,27 @@ export class BrowserPool {
       }
       throw error
     } finally {
+      let teardownTimedOut = false
       if (context) {
-        await context.destroyContext().catch(() => {})
+        let timer: NodeJS.Timeout | undefined
+        try {
+          teardownTimedOut = await Promise.race([
+            context.destroyContext().then(
+              () => false,
+              () => false
+            ),
+            new Promise<boolean>((resolve) => {
+              timer = setTimeout(() => resolve(true), CONTEXT_DESTROY_TIMEOUT_MS)
+              timer.unref()
+            })
+          ])
+        } finally {
+          if (timer) clearTimeout(timer)
+        }
       }
       slot.active--
       slot.completed++
-      if (slot.completed >= this.options.maxRequestsPerBrowser) {
+      if (teardownTimedOut || slot.completed >= this.options.maxRequestsPerBrowser) {
         this.triggerRecycle(slot)
       }
       this.closeIfDrained(slot)

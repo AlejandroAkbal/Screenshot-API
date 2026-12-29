@@ -10,6 +10,9 @@ on:
     - cron: '0 4 * * 1'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -45,8 +48,14 @@ jobs:
       - name: Build
         run: pnpm build
 
-      - name: Run unit tests
-        run: pnpm vitest run test/ssrf.test.ts
+      - name: Run tests
+        run: |
+          if [ -x /usr/bin/google-chrome ]; then
+            PUPPETEER_EXECUTABLE_PATH=/usr/bin/google-chrome pnpm test
+          else
+            pnpm exec puppeteer browsers install chrome
+            pnpm test
+          fi
 
   docker:
     needs: check
@@ -85,5 +94,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

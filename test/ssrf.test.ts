@@ -144,4 +144,92 @@ describe('SafeProxy', () => {
     expect(rawResponse).toContain('403 Forbidden')
     expect(proxy.wasRecentlyBlocked('100.64.0.1')).toBe(true)
   })
+
+  it('closes the downstream response when an upstream HTTP body truncates prematurely', async () => {
+    const truncatedUpstream = net.createServer((socket) => {
+      socket.once('data', () => {
+        socket.end('HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhi')
+      })
+    })
+    await new Promise<void>((resolve) => truncatedUpstream.listen(0, '127.0.0.1', resolve))
+    const upstreamPort = (truncatedUpstream.address() as net.AddressInfo).port
+
+    try {
+      proxy = await createSafeProxy({ allowPrivateTargets: true })
+      const proxyUrl = new URL(proxy.url)
+
+      const aborted = await new Promise<boolean>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Downstream response hung after upstream truncation')), 3000)
+        const req = http.request(
+          {
+            host: proxyUrl.hostname,
+            port: Number(proxyUrl.port),
+            method: 'GET',
+            path: `http://127.0.0.1:${upstreamPort}/truncated`,
+            headers: { host: `127.0.0.1:${upstreamPort}` }
+          },
+          (res) => {
+            res.resume()
+            res.on('error', () => {
+              clearTimeout(timer)
+              resolve(true)
+            })
+            res.on('close', () => {
+              clearTimeout(timer)
+              resolve(!res.complete)
+            })
+          }
+        )
+        req.on('error', () => {
+          clearTimeout(timer)
+          resolve(true)
+        })
+        req.end()
+      })
+
+      expect(aborted).toBe(true)
+    } finally {
+      await new Promise<void>((resolve) => truncatedUpstream.close(() => resolve()))
+    }
+  })
+
+  it('destroys open CONNECT tunnels so proxy.close() resolves promptly', async () => {
+    const tunnelTarget = net.createServer((socket) => {
+      socket.resume()
+    })
+    await new Promise<void>((resolve) => tunnelTarget.listen(0, '127.0.0.1', resolve))
+    const targetPort = (tunnelTarget.address() as net.AddressInfo).port
+
+    let client: net.Socket | undefined
+    try {
+      proxy = await createSafeProxy({ allowPrivateTargets: true })
+      const proxyUrl = new URL(proxy.url)
+
+      client = await new Promise<net.Socket>((resolve, reject) => {
+        const socket = net.connect(Number(proxyUrl.port), proxyUrl.hostname, () => {
+          socket.write(`CONNECT 127.0.0.1:${targetPort} HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\n\r\n`)
+        })
+        socket.once('data', (chunk) => {
+          if (chunk.toString('utf8').includes('200 Connection Established')) {
+            resolve(socket)
+          } else {
+            reject(new Error(`Unexpected CONNECT response: ${chunk.toString('utf8')}`))
+          }
+        })
+        socket.once('error', reject)
+      })
+      client.on('error', () => {})
+
+      await Promise.race([
+        proxy.close(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('proxy.close() hung with open CONNECT tunnel')), 2000)
+        )
+      ])
+      proxy = undefined
+    } finally {
+      client?.destroy()
+      await new Promise<void>((resolve) => tunnelTarget.close(() => resolve()))
+    }
+  })
 })

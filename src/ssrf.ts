@@ -1,6 +1,7 @@
 import dns from 'node:dns/promises'
 import http from 'node:http'
 import net from 'node:net'
+import { pipeline, type Duplex } from 'node:stream'
 import ipaddr from 'ipaddr.js'
 import { SsrfError } from './errors.js'
 
@@ -172,6 +173,19 @@ export async function createSafeProxy(options: {
   const allowPrivate = options.allowPrivateTargets ?? false
   const resolver = options.resolver ?? new PublicDnsResolver()
   const blockedHosts = new Map<string, number>()
+  const openTunnelSockets = new Set<Duplex>()
+  let closed = false
+
+  const trackTunnelSocket = (socket: Duplex) => {
+    if (closed) {
+      socket.destroy()
+      return
+    }
+    openTunnelSockets.add(socket)
+    socket.once('close', () => {
+      openTunnelSockets.delete(socket)
+    })
+  }
 
   const markBlocked = (hostname: string) => {
     const key = stripBrackets(hostname).toLowerCase().replace(/\.+$/, '')
@@ -247,7 +261,16 @@ export async function createSafeProxy(options: {
       },
       (upstreamRes) => {
         res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
-        upstreamRes.pipe(res)
+        upstreamRes.on('close', () => {
+          if (!upstreamRes.complete && !res.destroyed) {
+            res.destroy()
+          }
+        })
+        pipeline(upstreamRes, res, (err) => {
+          if (err && !res.destroyed) {
+            res.destroy()
+          }
+        })
       }
     )
 
@@ -257,14 +280,23 @@ export async function createSafeProxy(options: {
 
     upstream.on('error', () => {
       if (!res.headersSent) res.writeHead(502).end('Bad Gateway')
-      else res.destroy()
+      else if (!res.destroyed) res.destroy()
     })
 
+    res.on('close', () => {
+      if (!res.writableEnded && !upstream.destroyed) upstream.destroy()
+    })
     req.on('error', () => upstream.destroy())
     req.pipe(upstream)
   })
 
   server.on('connect', async (req, clientSocket, head) => {
+    if (closed) {
+      clientSocket.destroy()
+      return
+    }
+    trackTunnelSocket(clientSocket)
+
     const parsed = req.url ? parseConnectTarget(req.url) : null
     if (!parsed) {
       clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
@@ -286,6 +318,11 @@ export async function createSafeProxy(options: {
       return
     }
 
+    if (closed || clientSocket.destroyed) {
+      if (!clientSocket.destroyed) clientSocket.destroy()
+      return
+    }
+
     if (clientSocket instanceof net.Socket) clientSocket.setNoDelay(true)
     const upstream = net.connect({
       host: parsed.host,
@@ -294,6 +331,7 @@ export async function createSafeProxy(options: {
       autoSelectFamily: true,
       noDelay: true
     })
+    trackTunnelSocket(upstream)
 
     const cleanup = () => {
       if (!clientSocket.destroyed) clientSocket.destroy()
@@ -345,6 +383,11 @@ export async function createSafeProxy(options: {
     wasRecentlyBlocked,
     close: () =>
       new Promise<void>((resolve) => {
+        closed = true
+        for (const socket of openTunnelSockets) {
+          socket.destroy()
+        }
+        openTunnelSockets.clear()
         server.closeAllConnections()
         server.close(() => resolve())
       })
