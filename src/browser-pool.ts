@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module'
-import type { Frame, HTTPRequest, HTTPResponse, Page } from 'puppeteer'
+import type { CDPSession, Frame, HTTPRequest, HTTPResponse, Page } from 'puppeteer'
 import pLimit from 'p-limit'
 import type { CaptureQuery } from './schema.js'
 import {
@@ -18,8 +18,14 @@ interface GotoResult {
   error?: unknown
 }
 
-type BrowserlessGoto = ((page: Page, opts: Record<string, unknown>) => Promise<GotoResult>) &
-  Record<string, unknown>
+interface BrowserlessTimeouts {
+  postNavigationStep(ms?: number): number
+  [key: string]: unknown
+}
+
+type BrowserlessGoto = ((page: Page, opts: Record<string, unknown>) => Promise<GotoResult>) & {
+  timeouts?: BrowserlessTimeouts
+} & Record<string, unknown>
 
 interface BrowserlessContext {
   withPage<TArgs extends unknown[], TResult>(
@@ -50,8 +56,10 @@ const createBrowserless = require('browserless') as BrowserlessFactory
 const createScreenshot = require('@browserless/screenshot') as CreateScreenshotFactory
 const CONTEXT_DESTROY_TIMEOUT_MS = 5_000
 const POST_NAVIGATION_GRACE_MS = 15_000
-const POST_LOAD_IMAGE_WAIT_MS = 6_000
+const POST_LOAD_IMAGE_WAIT_MS = 5_000
+const PLACEHOLDER_CLEAR_WAIT_MS = 1_500
 const STALLED_SUBRESOURCE_IDLE_MS = 3_500
+const MAX_POST_NAV_STEP_MS = 2_000
 const BROWSER_DEFAULT_TIMEOUT_MS = 90_000
 // @browserless/goto allocates timeout * (2/3) * (7/8) = 7/12 to navigation; scale so navigation gets the full requested timeout.
 const GOTO_TIMEOUT_DIVISOR = 7 / 12
@@ -79,8 +87,15 @@ interface PageCaptureOutcome {
 
 function isTimeoutError(error: unknown): boolean {
   if (!(error instanceof Error)) return false
+  if (error.name === 'TimeoutError') return true
   const msg = error.message.toLowerCase()
-  return error.name === 'TimeoutError' || msg.includes('timed out') || msg.includes('timeout')
+  return (
+    msg.includes('timed out') ||
+    msg.includes('navigation timeout') ||
+    msg.includes('protocol timeout') ||
+    msg.includes('timeout exceeded') ||
+    /\btimeout of \d+/.test(msg)
+  )
 }
 
 function isCommittedHttpUrl(rawUrl: string): boolean {
@@ -116,9 +131,10 @@ async function waitForViewportImagesReady(page: Page, maxWaitMs: number): Promis
 
     try {
       const evalPromise = page
-        .evaluate(async (budgetMs: number) => {
+        .evaluate(async (budgetMs: number, placeholderMaxMs: number) => {
           const deadline = performance.now() + budgetMs
           const timeLeft = () => Math.max(0, deadline - performance.now())
+          let placeholderDeadline: number | undefined
           let didWait = false
 
           if (document.readyState !== 'complete') {
@@ -172,7 +188,25 @@ async function waitForViewportImagesReady(page: Page, maxWaitMs: number): Promis
             return items
           }
 
-          // Detect SSR placeholder overlays (two distinct images stacked on the same box, e.g. BBC/Next.js)
+          const PLACEHOLDER_HINT_RE = /placeholder|skeleton|shimmer|lqip|blur/i
+          const isPlaceholderImage = (el: HTMLImageElement, rect: DOMRect): boolean => {
+            const src = el.currentSrc || el.getAttribute('src') || ''
+            if (src === '' || src.startsWith('data:')) return true
+            const hints = `${src} ${el.id} ${el.className} ${el.alt} ${el.getAttribute('data-testid') || ''}`
+            if (PLACEHOLDER_HINT_RE.test(hints)) return true
+            if (
+              el.complete &&
+              el.naturalWidth > 0 &&
+              el.naturalHeight > 0 &&
+              (el.naturalWidth <= 32 || el.naturalHeight <= 32) &&
+              (rect.width >= el.naturalWidth * 4 || rect.height >= el.naturalHeight * 4)
+            ) {
+              return true
+            }
+            return false
+          }
+
+          // Detect SSR placeholder overlays (a placeholder image stacked on the same box as a real image, e.g. BBC/Next.js)
           const hasOverlappingPlaceholder = (
             imgs: Array<{ el: HTMLImageElement; rect: DOMRect }>
           ): boolean => {
@@ -180,6 +214,7 @@ async function waitForViewportImagesReady(page: Page, maxWaitMs: number): Promis
               const a = imgs[i]!
               if (a.rect.width < 32 || a.rect.height < 32) continue
               const srcA = a.el.currentSrc || a.el.getAttribute('src') || ''
+              const placeholderA = isPlaceholderImage(a.el, a.rect)
               for (let j = i + 1; j < imgs.length; j++) {
                 const b = imgs[j]!
                 if (b.rect.width < 32 || b.rect.height < 32) continue
@@ -190,7 +225,9 @@ async function waitForViewportImagesReady(page: Page, maxWaitMs: number): Promis
                   Math.abs(a.rect.height - b.rect.height) <= 8
                 ) {
                   const srcB = b.el.currentSrc || b.el.getAttribute('src') || ''
-                  if (srcA !== srcB) return true
+                  if (srcA !== srcB && (placeholderA || isPlaceholderImage(b.el, b.rect))) {
+                    return true
+                  }
                 }
               }
             }
@@ -254,7 +291,11 @@ async function waitForViewportImagesReady(page: Page, maxWaitMs: number): Promis
             }
 
             if (hasOverlappingPlaceholder(imgs)) {
-              if (timeLeft() <= 0) return false
+              if (placeholderDeadline === undefined) {
+                placeholderDeadline = Math.min(deadline, performance.now() + placeholderMaxMs)
+              }
+              const phLeft = placeholderDeadline - performance.now()
+              if (phLeft <= 0) break
               didWait = true
               await new Promise<void>((resolve) => {
                 let settled = false
@@ -274,7 +315,7 @@ async function waitForViewportImagesReady(page: Page, maxWaitMs: number): Promis
                   attributes: true,
                   attributeFilter: ['src', 'srcset', 'style', 'class', 'hidden']
                 })
-                const obsTimer = setTimeout(finish, Math.min(100, timeLeft()))
+                const obsTimer = setTimeout(finish, Math.min(100, phLeft))
               })
               continue
             }
@@ -296,7 +337,7 @@ async function waitForViewportImagesReady(page: Page, maxWaitMs: number): Promis
           }
 
           return document.readyState === 'complete'
-        }, remainingMs)
+        }, remainingMs, PLACEHOLDER_CLEAR_WAIT_MS)
         .catch((error: unknown) => {
           if (isContextDestroyedError(error)) {
             navDestroyed = true
@@ -329,16 +370,42 @@ async function waitForViewportImagesReady(page: Page, maxWaitMs: number): Promis
   }
 }
 
-function armStalledSubresourceGuard(
+async function stopPageLoading(page: Page): Promise<void> {
+  let cdp: CDPSession | undefined
+  try {
+    cdp = await page.createCDPSession()
+    await cdp.send('Page.stopLoading')
+  } catch {
+    // Ignore if page closed or already stopped
+  } finally {
+    await cdp?.detach().catch(() => {})
+  }
+}
+
+async function armStalledSubresourceGuard(
   page: Page,
   idleMs: number
-): { disarm: () => void; wasTriggered: () => boolean } {
+): Promise<{ disarm: () => void; wasTriggered: () => boolean }> {
   const inFlight = new Set<HTTPRequest>()
   let dclFired = false
   let loadFired = false
   let disarmed = false
   let triggered = false
+  let navGeneration = 0
   let timer: NodeJS.Timeout | undefined
+  let stopPromise: Promise<void> | undefined
+
+  let cdp: CDPSession | undefined
+  try {
+    cdp = await page.createCDPSession()
+    await cdp.send('Network.enable', {
+      maxTotalBufferSize: 0,
+      maxResourceBufferSize: 0
+    })
+  } catch {
+    await cdp?.detach().catch(() => {})
+    cdp = undefined
+  }
 
   const clearTimer = () => {
     if (timer) {
@@ -351,20 +418,23 @@ function armStalledSubresourceGuard(
     clearTimer()
     if (disarmed || !dclFired || loadFired) return
     if (inFlight.size === 0 || inFlight.size > 2) return
+    const scheduledGen = navGeneration
     timer = setTimeout(() => {
-      if (disarmed || !dclFired || loadFired) return
+      if (disarmed || !dclFired || loadFired || navGeneration !== scheduledGen) return
       if (inFlight.size === 0 || inFlight.size > 2) return
       triggered = true
-      disarm()
-      void page
-        .createCDPSession()
-        .then((cdp) =>
-          cdp
-            .send('Page.stopLoading')
-            .catch(() => {})
-            .finally(() => cdp.detach().catch(() => {}))
-        )
-        .catch(() => {})
+      const session = cdp
+      if (session) {
+        stopPromise = session
+          .send('Page.stopLoading')
+          .catch(() => {})
+          .finally(() => {
+            stopPromise = undefined
+            disarm()
+          })
+      } else {
+        disarm()
+      }
     }, idleMs)
     timer.unref()
   }
@@ -379,6 +449,7 @@ function armStalledSubresourceGuard(
   }
   const onFrameNavigated = (frame: Frame) => {
     if (frame !== page.mainFrame()) return
+    navGeneration++
     dclFired = false
     loadFired = false
     clearTimer()
@@ -388,6 +459,9 @@ function armStalledSubresourceGuard(
     schedule()
   }
   const onResponse = () => {
+    schedule()
+  }
+  const onDataReceived = () => {
     schedule()
   }
   const onRequestDone = (req: HTTPRequest) => {
@@ -406,6 +480,19 @@ function armStalledSubresourceGuard(
     page.off('response', onResponse)
     page.off('requestfinished', onRequestDone)
     page.off('requestfailed', onRequestDone)
+    if (cdp) {
+      const session = cdp
+      cdp = undefined
+      session.off('Network.dataReceived', onDataReceived)
+      const detach = () => {
+        void session.detach().catch(() => {})
+      }
+      if (stopPromise) {
+        void stopPromise.finally(detach)
+      } else {
+        detach()
+      }
+    }
   }
 
   page.on('domcontentloaded', onDcl)
@@ -415,6 +502,7 @@ function armStalledSubresourceGuard(
   page.on('response', onResponse)
   page.on('requestfinished', onRequestDone)
   page.on('requestfailed', onRequestDone)
+  cdp?.on('Network.dataReceived', onDataReceived)
 
   return { disarm, wasTriggered: () => triggered }
 }
@@ -551,8 +639,10 @@ export class BrowserPool {
 
     const timeoutMs = params.timeout * 1000
     const delayMs = params.delay * 1000
+    const postNavMarginMs = timeoutMs <= 2_000 ? 0 : Math.min(4_000, Math.floor(timeoutMs * 0.1))
+    const navBudgetMs = timeoutMs - postNavMarginMs
     const overallTimeoutMs = timeoutMs + delayMs + POST_NAVIGATION_GRACE_MS
-    const gotoBudgetMs = Math.ceil(timeoutMs / GOTO_TIMEOUT_DIVISOR)
+    const gotoBudgetMs = Math.ceil(navBudgetMs / GOTO_TIMEOUT_DIVISOR)
     let context: BrowserlessContext | undefined
 
     try {
@@ -565,7 +655,10 @@ export class BrowserPool {
             let navFailureText: string | undefined
             let navStartedAt = Date.now()
             let stalledGuardTriggered = false
+            let navTimedOut = false
+            let imageWaitTimedOut = false
             let mainFrameNavCount = 0
+            let settledNavCount = -1
 
             const onResponse = (response: HTTPResponse) => {
               if (!response.request().isNavigationRequest() || response.frame() !== page.mainFrame()) {
@@ -608,7 +701,7 @@ export class BrowserPool {
               }
 
               const committed = isCommittedHttpUrl(targetPage.url())
-              const timedOut = isTimeoutError(navError) || elapsedMs - delayMs >= timeoutMs - 250
+              const timedOut = isTimeoutError(navError) || elapsedMs - delayMs >= navBudgetMs - 250
 
               if (committed && isRenderableStatus(status)) {
                 if (navError && !timedOut) {
@@ -634,13 +727,25 @@ export class BrowserPool {
               throw new UpstreamNavigationError('Upstream site did not return a renderable page')
             }
 
+            const rawTimeouts = rawGoto.timeouts
+            const cappedTimeouts = rawTimeouts
+              ? {
+                  ...rawTimeouts,
+                  postNavigationStep: (ms?: number) =>
+                    Math.min(rawTimeouts.postNavigationStep(ms), MAX_POST_NAV_STEP_MS)
+                }
+              : undefined
+
             const wrappedGoto: BrowserlessGoto = Object.assign(
               async (targetPage: Page, gotoOpts: Record<string, unknown>): Promise<GotoResult> => {
                 navStartedAt = Date.now()
                 stalledGuardTriggered = false
-                targetPage.setDefaultNavigationTimeout(timeoutMs)
+                navTimedOut = false
+                imageWaitTimedOut = false
+                settledNavCount = -1
+                targetPage.setDefaultNavigationTimeout(navBudgetMs)
 
-                const stalledGuard = armStalledSubresourceGuard(
+                const stalledGuard = await armStalledSubresourceGuard(
                   targetPage,
                   STALLED_SUBRESOURCE_IDLE_MS
                 )
@@ -668,36 +773,44 @@ export class BrowserPool {
                         return
                       }
                       ranAutoReady = true
+                      const stepCapMs = cappedTimeouts
+                        ? cappedTimeouts.postNavigationStep(timeoutMs)
+                        : MAX_POST_NAV_STEP_MS
                       for (let pass = 0; pass < 2; pass++) {
                         const elapsedMs = Date.now() - navStartedAt
+                        navTimedOut = navTimedOut || elapsedMs - delayMs >= navBudgetMs - 250
                         const remainingImageWaitMs =
-                          stalledGuardTriggered || elapsedMs >= timeoutMs - 500
+                          stalledGuardTriggered || navTimedOut
                             ? 0
-                            : Math.min(
-                                Math.max(0, timeoutMs + delayMs - elapsedMs),
-                                POST_LOAD_IMAGE_WAIT_MS
+                            : Math.max(
+                                0,
+                                Math.min(
+                                  timeoutMs + delayMs - elapsedMs - stepCapMs - 500,
+                                  POST_LOAD_IMAGE_WAIT_MS
+                                )
                               )
-                        await waitForViewportImagesReady(autoPage, remainingImageWaitMs)
+                        if (remainingImageWaitMs > 0) {
+                          const ready = await waitForViewportImagesReady(autoPage, remainingImageWaitMs)
+                          if (!ready) {
+                            imageWaitTimedOut = true
+                            await stopPageLoading(autoPage)
+                          }
+                        }
+                        settledNavCount = mainFrameNavCount
                         const navBefore = mainFrameNavCount
-                        const autoBudget =
-                          elapsedMs >= timeoutMs - 500
-                            ? Math.min(ctx?.timeout ?? 1_500, 1_500)
-                            : ctx?.timeout
-                        await origWaitUntilAuto(autoPage, { ...ctx, timeout: autoBudget })
+                        await origWaitUntilAuto(autoPage, ctx)
 
-                        // If a late client-side redirect (e.g. geo-redirect) happened during capture
-                        // or the viewport is still settling with budget left, wait and recapture once.
+                        // Recapture once only if a late client-side redirect occurred during capture.
                         const afterElapsedMs = Date.now() - navStartedAt
                         if (
                           pass === 1 ||
+                          mainFrameNavCount === navBefore ||
                           stalledGuardTriggered ||
-                          afterElapsedMs >= timeoutMs - 500
+                          afterElapsedMs - delayMs >= navBudgetMs - 500
                         ) {
                           break
                         }
-                        if (mainFrameNavCount === navBefore && (await waitForViewportImagesReady(autoPage, 0))) {
-                          break
-                        }
+                        imageWaitTimedOut = false
                       }
                     }
                   : undefined
@@ -717,17 +830,20 @@ export class BrowserPool {
                 const elapsedMs = Date.now() - navStartedAt
                 assertNavigationCommitted(targetPage, finalStatus, result.error, elapsedMs)
 
-                if (!ranAutoReady) {
+                if (!ranAutoReady && !stalledGuardTriggered && elapsedMs - delayMs < navBudgetMs - 250) {
                   const remainingImageWaitMs = Math.min(
-                    Math.max(0, timeoutMs + delayMs - elapsedMs),
+                    Math.max(0, timeoutMs + delayMs - elapsedMs - 500),
                     POST_LOAD_IMAGE_WAIT_MS
                   )
-                  await waitForViewportImagesReady(targetPage, remainingImageWaitMs)
+                  if (remainingImageWaitMs > 0) {
+                    await waitForViewportImagesReady(targetPage, remainingImageWaitMs)
+                  }
                 }
 
                 return result
               },
-              rawGoto
+              rawGoto,
+              ...(cappedTimeouts ? [{ timeouts: cappedTimeouts }] : [])
             )
 
             const take = createScreenshot({ goto: wrappedGoto })(page)
@@ -739,9 +855,22 @@ export class BrowserPool {
             try {
               const raw = await take(url, {
                 ...opts,
+                readyTimeout: ({ stepTimeout }: { stepTimeout: number }) => {
+                  if (stalledGuardTriggered || navTimedOut || imageWaitTimedOut) {
+                    return 50
+                  }
+                  const remainingMs = timeoutMs + delayMs - (Date.now() - navStartedAt)
+                  return Math.max(150, Math.min(stepTimeout, remainingMs))
+                },
                 isPageReady: async ({ page: readyPage, isWhite }: { page: Page; isWhite: boolean }) => {
                   if (isWhite) return false
-                  if (stalledGuardTriggered || Date.now() - navStartedAt >= timeoutMs - 500) {
+                  if (
+                    stalledGuardTriggered ||
+                    navTimedOut ||
+                    imageWaitTimedOut ||
+                    Date.now() - navStartedAt >= navBudgetMs - 250 ||
+                    mainFrameNavCount === settledNavCount
+                  ) {
                     return true
                   }
                   return waitForViewportImagesReady(readyPage, 0)

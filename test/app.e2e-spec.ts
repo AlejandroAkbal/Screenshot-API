@@ -145,6 +145,7 @@ describe('Screenshot API (live browser rendering)', () => {
   let fixtureServer: http.Server
   let fixtureOrigin: string
   let okHits = 0
+  let etag304Hits = 0
 
   beforeAll(async () => {
     fixtureServer = http.createServer((req, res) => {
@@ -172,7 +173,7 @@ describe('Screenshot API (live browser rendering)', () => {
         res.end()
         return
       }
-      if (req.url === '/download') {
+      if (req.url === '/download' || req.url === '/timeout-report') {
         res.writeHead(200, {
           'content-type': 'application/octet-stream',
           'content-disposition': 'attachment; filename="sample.bin"'
@@ -287,8 +288,62 @@ describe('Screenshot API (live browser rendering)', () => {
         </body></html>`)
         return
       }
+      if (req.url === '/stacked-photos') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end(`<!doctype html><html><body style="margin:0;background:#111827">
+          <div style="position:relative;width:300px;height:300px">
+            <img src="/real-photo.svg?before" width="300" height="300" style="position:absolute;inset:0;width:300px;height:300px" />
+            <img src="/real-photo.svg?after" width="300" height="300" style="position:absolute;inset:0;width:300px;height:300px" />
+          </div></body></html>`)
+        return
+      }
+      if (req.url === '/streamed-green.svg') {
+        res.writeHead(200, { 'content-type': 'image/svg+xml' })
+        res.write('<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300">')
+        let tick = 0
+        const interval = setInterval(() => {
+          if (res.destroyed) {
+            clearInterval(interval)
+            return
+          }
+          tick++
+          if (tick < 10) {
+            res.write(`<!-- chunk ${tick} ${'x'.repeat(256)} -->`)
+          } else {
+            clearInterval(interval)
+            res.end('<rect width="300" height="300" fill="#16a34a"/></svg>')
+          }
+        }, 550)
+        res.on('close', () => clearInterval(interval))
+        return
+      }
+      if (req.url === '/streamed-image') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end(`<!doctype html><html><body style="margin:0;background:#111827">
+          <img src="/streamed-green.svg" width="300" height="300" /></body></html>`)
+        return
+      }
+      if (req.url === '/post-load-stalled-image') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end(`<!doctype html><html><body style="margin:0;background:#1e293b;color:#fff;padding:48px;font-family:sans-serif">
+          <h1>Post-load Stalled Image</h1>
+          <div id="slot" style="width:300px;height:300px"></div>
+          <script>
+            window.addEventListener('load', () => {
+              setTimeout(() => {
+                const img = document.createElement('img')
+                img.width = 300
+                img.height = 300
+                img.src = '/slow-asset?post-load'
+                document.getElementById('slot').appendChild(img)
+              }, 100)
+            })
+          </script></body></html>`)
+        return
+      }
       if (req.url === '/etag-reload') {
         if (req.headers['if-none-match'] === '"v1"') {
+          etag304Hits++
           res.writeHead(304, { etag: '"v1"', 'cache-control': 'no-cache' })
           res.end()
           return
@@ -362,7 +417,7 @@ describe('Screenshot API (live browser rendering)', () => {
   })
 
   it('returns 502 with no-store for HTTP 404, 500, 204, and file downloads', async () => {
-    for (const route of ['/not-found', '/server-error', '/no-content', '/download']) {
+    for (const route of ['/not-found', '/server-error', '/no-content', '/download', '/timeout-report']) {
       const res = await app.inject({
         method: 'GET',
         url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}${route}`)}&timeout=5`
@@ -499,6 +554,7 @@ describe('Screenshot API (live browser rendering)', () => {
   }, 15_000)
 
   it('renders committed pages that revalidate with HTTP 304 on self-reload', async () => {
+    const before304 = etag304Hits
     const res = await app.inject({
       method: 'GET',
       url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}/etag-reload`)}&width=640&height=480&mime_type=webp&timeout=10`
@@ -506,6 +562,7 @@ describe('Screenshot API (live browser rendering)', () => {
     expect(res.statusCode).toBe(200)
     expect(hasImageMagic(res.rawPayload, 'webp')).toBe(true)
     expect(res.headers['cache-control']).toContain('s-maxage=')
+    expect(etag304Hits - before304).toBeGreaterThanOrEqual(1)
   }, 15_000)
 
   it('waits for an overlapping placeholder image overlay to clear before capture', async () => {
@@ -544,4 +601,41 @@ describe('Screenshot API (live browser rendering)', () => {
     expect(g).toBeLessThan(70)
     expect(b).toBeLessThan(70)
   }, 20_000)
+
+  it('does not stall on permanent stacked non-placeholder images', async () => {
+    const started = Date.now()
+    const res = await app.inject({
+      method: 'GET',
+      url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}/stacked-photos`)}&width=400&height=400&mime_type=webp&timeout=8`
+    })
+    const elapsed = Date.now() - started
+    expect(res.statusCode).toBe(200)
+    expect(hasImageMagic(res.rawPayload, 'webp')).toBe(true)
+    expect(elapsed).toBeLessThan(3_500)
+  }, 15_000)
+
+  it('does not abort a slowly streaming image that keeps delivering body chunks', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}/streamed-image`)}&width=400&height=400&mime_type=png&timeout=15`
+    })
+    expect(res.statusCode).toBe(200)
+    expect(hasImageMagic(res.rawPayload, 'png')).toBe(true)
+    const [r, g, b] = readPngPixel(res.rawPayload, 150, 150)
+    expect(r).toBeLessThan(70)
+    expect(g).toBeGreaterThan(130)
+    expect(b).toBeLessThan(110)
+  }, 25_000)
+
+  it('stays well under timeout when an image inserted after load stalls', async () => {
+    const started = Date.now()
+    const res = await app.inject({
+      method: 'GET',
+      url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}/post-load-stalled-image`)}&width=400&height=400&mime_type=webp&timeout=15`
+    })
+    const elapsed = Date.now() - started
+    expect(res.statusCode).toBe(200)
+    expect(hasImageMagic(res.rawPayload, 'webp')).toBe(true)
+    expect(elapsed).toBeLessThan(9_000)
+  }, 25_000)
 })

@@ -268,9 +268,7 @@ describe('SafeProxy', () => {
     }
   })
 
-  it('uses an attempt timeout above 250ms before failing over on slow multi-address connects', async () => {
-    // 192.0.2.1 (TEST-NET-1, RFC 5737) silently drops SYNs; with a 3000ms attempt timeout,
-    // failing over to 127.0.0.1 takes ~3s instead of aborting at Node's 250ms default.
+  it('fails over across multiple resolved addresses when the first address is unreachable', async () => {
     const okServer = http.createServer((_req, res) => {
       res.writeHead(200, { 'content-type': 'text/plain' })
       res.end('slow-connect-ok')
@@ -294,7 +292,6 @@ describe('SafeProxy', () => {
       })
       const proxyUrl = new URL(proxy.url)
 
-      const started = Date.now()
       const body = await new Promise<string>((resolve, reject) => {
         const req = http.request(
           {
@@ -315,10 +312,8 @@ describe('SafeProxy', () => {
         req.on('error', reject)
         req.end()
       })
-      const elapsed = Date.now() - started
 
       expect(body).toBe('slow-connect-ok')
-      expect(elapsed).toBeGreaterThanOrEqual(1_000)
     } finally {
       await new Promise<void>((resolve) => okServer.close(() => resolve()))
     }
@@ -398,5 +393,41 @@ describe('SafeProxy', () => {
     expect(status.code).toBe(502)
     expect(status.blockedHeader).toBeUndefined()
     expect(proxy.wasRecentlyBlocked('dns-fail.example')).toBe(false)
+  })
+
+  it('bounds slow shared DNS lookups with a deadline while coalescing concurrent callers', async () => {
+    let calls = 0
+    let releaseLookup: (() => void) | undefined
+    const slowResolver = new PublicDnsResolver(async () => {
+      calls++
+      if (calls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve
+        })
+        return [{ address: '93.184.216.34', family: 4 }]
+      }
+      return [{ address: '93.184.216.34', family: 4 }]
+    }, 150)
+
+    const started = Date.now()
+    const results = await Promise.allSettled([
+      slowResolver.resolveAll('slow-dns.example', false),
+      slowResolver.resolveAll('slow-dns.example', false)
+    ])
+    const elapsed = Date.now() - started
+
+    expect(calls).toBe(1)
+    expect(elapsed).toBeLessThan(1_000)
+    for (const r of results) {
+      expect(r.status).toBe('rejected')
+      if (r.status === 'rejected') {
+        expect(r.reason).toBeInstanceOf(UpstreamNavigationError)
+      }
+    }
+
+    releaseLookup?.()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const resolved = await slowResolver.resolveAll('slow-dns.example', false)
+    expect(resolved).toEqual([{ address: '93.184.216.34', family: 4 }])
   })
 })

@@ -12,6 +12,7 @@ const DNS_CACHE_MAX_ENTRIES = 512
 const BLOCK_LOG_TTL_MS = 10_000
 const CONNECT_ATTEMPT_TIMEOUT_MS = 3_000
 const DNS_RETRY_DELAY_MS = 100
+const DNS_LOOKUP_DEADLINE_MS = 5_000
 // Must exceed max capture timeout (60s) + max delay (5s) + post-navigation grace (15s)
 const UPSTREAM_IDLE_TIMEOUT_MS = 90_000
 
@@ -66,11 +67,27 @@ const defaultDnsLookup: DnsLookupFn = async (hostname) => {
   }))
 }
 
+function withDeadline<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new UpstreamNavigationError(message)), ms)
+      timer.unref()
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
 export class PublicDnsResolver {
   private readonly cache = new Map<string, CacheEntry>()
   private readonly inFlight = new Map<string, Promise<ResolvedAddress[]>>()
 
-  constructor(private readonly lookupFn: DnsLookupFn = defaultDnsLookup) {}
+  constructor(
+    private readonly lookupFn: DnsLookupFn = defaultDnsLookup,
+    private readonly lookupDeadlineMs: number = DNS_LOOKUP_DEADLINE_MS
+  ) {}
 
   private async lookupWithRetry(normalized: string): Promise<ResolvedAddress[]> {
     let addresses: ResolvedAddress[]
@@ -130,9 +147,10 @@ export class PublicDnsResolver {
             this.inFlight.delete(normalized)
           }
         })
+        pending.catch(() => {})
         this.inFlight.set(normalized, pending)
       }
-      addresses = await pending
+      addresses = await withDeadline(pending, this.lookupDeadlineMs, 'DNS lookup timed out')
     }
 
     if (!allowPrivate) {
