@@ -194,7 +194,7 @@ describe('Screenshot API (live browser rendering)', () => {
         res.on('close', () => clearTimeout(timer))
         return
       }
-      if (req.url === '/slow-asset') {
+      if (req.url?.startsWith('/slow-asset')) {
         // Stalled subresource image
         return
       }
@@ -240,6 +240,51 @@ describe('Screenshot API (live browser rendering)', () => {
               }, 200)
             })
           </script></body></html>`)
+        return
+      }
+      if (req.url === '/grey-placeholder.svg') {
+        res.writeHead(200, { 'content-type': 'image/svg+xml' })
+        res.end('<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="#808080"/></svg>')
+        return
+      }
+      if (req.url === '/real-photo.svg') {
+        res.writeHead(200, { 'content-type': 'image/svg+xml' })
+        res.end('<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="#dc2626"/></svg>')
+        return
+      }
+      if (req.url === '/overlapping-placeholder') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end(`<!doctype html><html><body style="margin:0;background:#111827">
+          <div style="position:relative;width:300px;height:300px">
+            <img id="ph" src="/grey-placeholder.svg" width="300" height="300" style="position:absolute;inset:0;width:300px;height:300px" />
+            <img src="/real-photo.svg" width="300" height="300" style="width:300px;height:300px" />
+          </div>
+          <script>
+            window.addEventListener('load', () => {
+              setTimeout(() => { document.getElementById('ph')?.remove() }, 600)
+            })
+          </script></body></html>`)
+        return
+      }
+      if (req.url === '/client-redirect') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end(`<!doctype html><html><body style="margin:0;background:#808080">
+          <h1>Redirecting...</h1>
+          <script>
+            window.addEventListener('load', () => {
+              setTimeout(() => { window.location.replace('/overlapping-placeholder') }, 350)
+            })
+          </script></body></html>`)
+        return
+      }
+      if (req.url === '/three-stalled') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end(`<!doctype html><html><body style="margin:0;background:#0f172a;color:#fff;padding:48px;font-family:sans-serif">
+          <h1>Three Stalled Assets</h1>
+          <img src="/slow-asset?1" width="50" height="50" />
+          <img src="/slow-asset?2" width="50" height="50" />
+          <img src="/slow-asset?3" width="50" height="50" />
+        </body></html>`)
         return
       }
       if (req.url === '/etag-reload') {
@@ -462,4 +507,41 @@ describe('Screenshot API (live browser rendering)', () => {
     expect(hasImageMagic(res.rawPayload, 'webp')).toBe(true)
     expect(res.headers['cache-control']).toContain('s-maxage=')
   }, 15_000)
+
+  it('waits for an overlapping placeholder image overlay to clear before capture', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}/overlapping-placeholder`)}&width=400&height=400&mime_type=png&timeout=10`
+    })
+    expect(res.statusCode).toBe(200)
+    expect(hasImageMagic(res.rawPayload, 'png')).toBe(true)
+    const [r, g, b] = readPngPixel(res.rawPayload, 150, 150)
+    expect(r).toBeGreaterThan(180)
+    expect(g).toBeLessThan(70)
+    expect(b).toBeLessThan(70)
+  }, 15_000)
+
+  it('still returns 200 when three or more subresources stall past timeout', async () => {
+    const started = Date.now()
+    const res = await app.inject({
+      method: 'GET',
+      url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}/three-stalled`)}&width=640&height=480&mime_type=webp&timeout=4`
+    })
+    expect(res.statusCode).toBe(200)
+    expect(hasImageMagic(res.rawPayload, 'webp')).toBe(true)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(3_500)
+  }, 25_000)
+
+  it('recaptures after a post-load client-side redirect settles its images', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}/client-redirect`)}&width=400&height=400&mime_type=png&timeout=15`
+    })
+    expect(res.statusCode).toBe(200)
+    expect(hasImageMagic(res.rawPayload, 'png')).toBe(true)
+    const [r, g, b] = readPngPixel(res.rawPayload, 150, 150)
+    expect(r).toBeGreaterThan(180)
+    expect(g).toBeLessThan(70)
+    expect(b).toBeLessThan(70)
+  }, 20_000)
 })

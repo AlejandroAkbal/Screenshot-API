@@ -3,7 +3,7 @@ import http from 'node:http'
 import net from 'node:net'
 import { pipeline, type Duplex } from 'node:stream'
 import ipaddr from 'ipaddr.js'
-import { SsrfError } from './errors.js'
+import { SsrfError, UpstreamNavigationError } from './errors.js'
 
 const BLOCKED_HOSTNAMES = new Set(['localhost', 'metadata', 'metadata.google.internal'])
 const BLOCKED_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa', '.lan', '.corp']
@@ -11,8 +11,9 @@ const DNS_CACHE_TTL_MS = 10_000
 const DNS_CACHE_MAX_ENTRIES = 512
 const BLOCK_LOG_TTL_MS = 10_000
 const CONNECT_ATTEMPT_TIMEOUT_MS = 3_000
-// Must exceed max capture timeout (60s) + max delay (5s) + post-navigation grace (5s)
-const UPSTREAM_IDLE_TIMEOUT_MS = 75_000
+const DNS_RETRY_DELAY_MS = 100
+// Must exceed max capture timeout (60s) + max delay (5s) + post-navigation grace (15s)
+const UPSTREAM_IDLE_TIMEOUT_MS = 90_000
 
 export const PROXY_BLOCKED_HEADER = 'x-screenshot-proxy-blocked'
 
@@ -55,8 +56,48 @@ interface CacheEntry {
   addresses: ResolvedAddress[]
 }
 
+export type DnsLookupFn = (hostname: string) => Promise<ResolvedAddress[]>
+
+const defaultDnsLookup: DnsLookupFn = async (hostname) => {
+  const entries = await dns.lookup(hostname, { all: true, verbatim: true })
+  return entries.map((entry) => ({
+    address: entry.address,
+    family: entry.family as 4 | 6
+  }))
+}
+
 export class PublicDnsResolver {
   private readonly cache = new Map<string, CacheEntry>()
+  private readonly inFlight = new Map<string, Promise<ResolvedAddress[]>>()
+
+  constructor(private readonly lookupFn: DnsLookupFn = defaultDnsLookup) {}
+
+  private async lookupWithRetry(normalized: string): Promise<ResolvedAddress[]> {
+    let addresses: ResolvedAddress[]
+    try {
+      addresses = await this.lookupFn(normalized)
+    } catch {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, DNS_RETRY_DELAY_MS)
+        timer.unref()
+      })
+      try {
+        addresses = await this.lookupFn(normalized)
+      } catch {
+        throw new UpstreamNavigationError('Failed to resolve target hostname')
+      }
+    }
+
+    if (addresses.length === 0) {
+      throw new UpstreamNavigationError('Target hostname resolved to no addresses')
+    }
+
+    if (this.cache.size >= DNS_CACHE_MAX_ENTRIES) {
+      this.cache.clear()
+    }
+    this.cache.set(normalized, { expiresAt: Date.now() + DNS_CACHE_TTL_MS, addresses })
+    return addresses
+  }
 
   async resolveAll(hostname: string, allowPrivate: boolean): Promise<ResolvedAddress[]> {
     const cleaned = stripBrackets(hostname.trim())
@@ -82,26 +123,16 @@ export class PublicDnsResolver {
     if (cached && cached.expiresAt > now) {
       addresses = cached.addresses
     } else {
-      let lookedUp
-      try {
-        lookedUp = await dns.lookup(normalized, { all: true, verbatim: true })
-      } catch {
-        throw new SsrfError('Failed to resolve target hostname')
+      let pending = this.inFlight.get(normalized)
+      if (!pending) {
+        pending = this.lookupWithRetry(normalized).finally(() => {
+          if (this.inFlight.get(normalized) === pending) {
+            this.inFlight.delete(normalized)
+          }
+        })
+        this.inFlight.set(normalized, pending)
       }
-
-      if (lookedUp.length === 0) {
-        throw new SsrfError('Target hostname resolved to no addresses')
-      }
-
-      addresses = lookedUp.map((entry) => ({
-        address: entry.address,
-        family: entry.family as 4 | 6
-      }))
-
-      if (this.cache.size >= DNS_CACHE_MAX_ENTRIES) {
-        this.cache.clear()
-      }
-      this.cache.set(normalized, { expiresAt: now + DNS_CACHE_TTL_MS, addresses })
+      addresses = await pending
     }
 
     if (!allowPrivate) {

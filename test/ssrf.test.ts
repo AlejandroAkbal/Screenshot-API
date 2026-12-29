@@ -1,7 +1,7 @@
 import http from 'node:http'
 import net from 'node:net'
 import { afterEach, describe, expect, it } from 'vitest'
-import { SsrfError } from '../src/errors.js'
+import { SsrfError, UpstreamNavigationError } from '../src/errors.js'
 import {
   PROXY_BLOCKED_HEADER,
   PublicDnsResolver,
@@ -82,6 +82,41 @@ describe('SSRF validation', () => {
     for (const url of badUrls) {
       await expect(assertPublicUrl(url, resolver, false)).rejects.toBeInstanceOf(SsrfError)
     }
+  })
+
+  it('retries once on transient DNS failure and coalesces simultaneous lookups for the same host', async () => {
+    let calls = 0
+    const resolver = new PublicDnsResolver(async () => {
+      calls++
+      if (calls === 1) {
+        throw Object.assign(new Error('EAI_AGAIN'), { code: 'EAI_AGAIN' })
+      }
+      return [{ address: '93.184.216.34', family: 4 }]
+    })
+
+    const [a, b, c] = await Promise.all([
+      resolver.resolveAll('transient.example', false),
+      resolver.resolveAll('transient.example', false),
+      resolver.resolveAll('transient.example', false)
+    ])
+
+    expect(calls).toBe(2)
+    expect(a).toEqual([{ address: '93.184.216.34', family: 4 }])
+    expect(b).toEqual(a)
+    expect(c).toEqual(a)
+  })
+
+  it('reports persistent DNS failures as 502 UpstreamNavigationError instead of SSRF blocked', async () => {
+    let calls = 0
+    const resolver = new PublicDnsResolver(async () => {
+      calls++
+      throw Object.assign(new Error('EAI_AGAIN'), { code: 'EAI_AGAIN' })
+    })
+
+    await expect(assertPublicUrl('https://flaky.example/', resolver, false)).rejects.toBeInstanceOf(
+      UpstreamNavigationError
+    )
+    expect(calls).toBe(2)
   })
 })
 
@@ -331,4 +366,37 @@ describe('SafeProxy', () => {
       await new Promise<void>((resolve) => slowUpstream.close(() => resolve()))
     }
   }, 45_000)
+
+  it('returns 502 without marking the host blocked when DNS fails in the proxy', async () => {
+    const failingResolver = new PublicDnsResolver(async () => {
+      throw Object.assign(new Error('EAI_AGAIN'), { code: 'EAI_AGAIN' })
+    })
+    proxy = await createSafeProxy({ allowPrivateTargets: false, resolver: failingResolver })
+    const proxyUrl = new URL(proxy.url)
+
+    const status = await new Promise<{ code: number; blockedHeader: string | undefined }>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: proxyUrl.hostname,
+          port: Number(proxyUrl.port),
+          method: 'GET',
+          path: 'http://dns-fail.example/',
+          headers: { host: 'dns-fail.example' }
+        },
+        (res) => {
+          res.resume()
+          resolve({
+            code: res.statusCode ?? 0,
+            blockedHeader: res.headers[PROXY_BLOCKED_HEADER] as string | undefined
+          })
+        }
+      )
+      req.on('error', reject)
+      req.end()
+    })
+
+    expect(status.code).toBe(502)
+    expect(status.blockedHeader).toBeUndefined()
+    expect(proxy.wasRecentlyBlocked('dns-fail.example')).toBe(false)
+  })
 })

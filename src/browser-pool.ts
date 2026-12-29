@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module'
-import type { HTTPRequest, HTTPResponse, Page } from 'puppeteer'
+import type { Frame, HTTPRequest, HTTPResponse, Page } from 'puppeteer'
 import pLimit from 'p-limit'
 import type { CaptureQuery } from './schema.js'
 import {
@@ -49,9 +49,10 @@ type CreateScreenshotFactory = (opts: {
 const createBrowserless = require('browserless') as BrowserlessFactory
 const createScreenshot = require('@browserless/screenshot') as CreateScreenshotFactory
 const CONTEXT_DESTROY_TIMEOUT_MS = 5_000
-const POST_NAVIGATION_GRACE_MS = 5_000
-const POST_LOAD_IMAGE_WAIT_MS = 3_000
-const BROWSER_DEFAULT_TIMEOUT_MS = 75_000
+const POST_NAVIGATION_GRACE_MS = 15_000
+const POST_LOAD_IMAGE_WAIT_MS = 6_000
+const STALLED_SUBRESOURCE_IDLE_MS = 3_500
+const BROWSER_DEFAULT_TIMEOUT_MS = 90_000
 // @browserless/goto allocates timeout * (2/3) * (7/8) = 7/12 to navigation; scale so navigation gets the full requested timeout.
 const GOTO_TIMEOUT_DIVISOR = 7 / 12
 
@@ -93,98 +94,329 @@ function isRenderableStatus(status: number | undefined): status is number {
   )
 }
 
-async function waitForPendingViewportImages(page: Page, maxWaitMs: number): Promise<void> {
-  if (maxWaitMs <= 0) return
+function isContextDestroyedError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const msg = error.message.toLowerCase()
+  return (
+    msg.includes('execution context was destroyed') ||
+    msg.includes('cannot find context') ||
+    msg.includes('frame was detached') ||
+    msg.includes('inspected target navigated')
+  )
+}
 
-  let timer: NodeJS.Timeout | undefined
-  try {
-    const waitPromise = page
-      .evaluate(async (budgetMs: number) => {
-        const viewW = window.innerWidth || document.documentElement.clientWidth
-        const viewH = window.innerHeight || document.documentElement.clientHeight
-        const pending: HTMLImageElement[] = []
+async function waitForViewportImagesReady(page: Page, maxWaitMs: number): Promise<boolean> {
+  const deadlineAt = Date.now() + Math.max(0, maxWaitMs)
 
-        for (const el of document.querySelectorAll('img:not([aria-hidden="true"])')) {
-          if (!(el instanceof HTMLImageElement)) continue
-          const rect = el.getBoundingClientRect()
-          if (rect.width < 16 || rect.height < 16) continue
-          if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= viewH || rect.left >= viewW) {
-            continue
+  while (true) {
+    const remainingMs = Math.max(0, deadlineAt - Date.now())
+    let timer: NodeJS.Timeout | undefined
+    let navDestroyed = false
+    let ready: boolean
+
+    try {
+      const evalPromise = page
+        .evaluate(async (budgetMs: number) => {
+          const deadline = performance.now() + budgetMs
+          const timeLeft = () => Math.max(0, deadline - performance.now())
+          let didWait = false
+
+          if (document.readyState !== 'complete') {
+            if (timeLeft() <= 0) return false
+            didWait = true
+            await new Promise<void>((resolve) => {
+              let settled = false
+              const finish = () => {
+                if (settled) return
+                settled = true
+                clearTimeout(loadTimer)
+                window.removeEventListener('load', finish)
+                resolve()
+              }
+              const loadTimer = setTimeout(finish, timeLeft())
+              window.addEventListener('load', finish, { once: true })
+              if (document.readyState === 'complete') finish()
+            })
           }
-          const style = window.getComputedStyle(el)
-          if (style.display === 'none' || style.visibility === 'hidden') continue
 
-          if (!el.complete) {
-            if (el.loading === 'lazy') {
-              el.loading = 'eager'
+          const isVisible = (el: HTMLElement): boolean => {
+            let node: HTMLElement | null = el
+            while (node) {
+              const style = window.getComputedStyle(node)
+              if (
+                style.display === 'none' ||
+                style.visibility === 'hidden' ||
+                Number.parseFloat(style.opacity) <= 0.05
+              ) {
+                return false
+              }
+              node = node.parentElement
             }
-            pending.push(el)
+            return true
           }
-        }
 
-        if (pending.length === 0) return
-
-        await new Promise<void>((resolve) => {
-          let remaining = pending.length
-          let settled = false
-          const finish = () => {
-            if (settled) return
-            settled = true
-            clearTimeout(deadline)
-            resolve()
-          }
-          const deadline = setTimeout(finish, budgetMs)
-          const onDone = (img: HTMLImageElement) => {
-            const finalize = () => {
-              remaining -= 1
-              if (remaining <= 0) finish()
+          const getViewportImages = (): Array<{ el: HTMLImageElement; rect: DOMRect }> => {
+            const viewW = window.innerWidth || document.documentElement.clientWidth
+            const viewH = window.innerHeight || document.documentElement.clientHeight
+            const items: Array<{ el: HTMLImageElement; rect: DOMRect }> = []
+            for (const el of document.querySelectorAll('img:not([aria-hidden="true"])')) {
+              if (!(el instanceof HTMLImageElement)) continue
+              const rect = el.getBoundingClientRect()
+              if (rect.width < 16 || rect.height < 16) continue
+              if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= viewH || rect.left >= viewW) {
+                continue
+              }
+              if (!isVisible(el)) continue
+              items.push({ el, rect })
             }
-            if (img.naturalWidth > 0 && typeof img.decode === 'function') {
-              img.decode().then(finalize, finalize)
-            } else {
-              finalize()
-            }
+            return items
           }
 
-          for (const img of pending) {
-            if (img.complete) {
-              onDone(img)
+          // Detect SSR placeholder overlays (two distinct images stacked on the same box, e.g. BBC/Next.js)
+          const hasOverlappingPlaceholder = (
+            imgs: Array<{ el: HTMLImageElement; rect: DOMRect }>
+          ): boolean => {
+            for (let i = 0; i < imgs.length; i++) {
+              const a = imgs[i]!
+              if (a.rect.width < 32 || a.rect.height < 32) continue
+              const srcA = a.el.currentSrc || a.el.getAttribute('src') || ''
+              for (let j = i + 1; j < imgs.length; j++) {
+                const b = imgs[j]!
+                if (b.rect.width < 32 || b.rect.height < 32) continue
+                if (
+                  Math.abs(a.rect.left - b.rect.left) <= 8 &&
+                  Math.abs(a.rect.top - b.rect.top) <= 8 &&
+                  Math.abs(a.rect.width - b.rect.width) <= 8 &&
+                  Math.abs(a.rect.height - b.rect.height) <= 8
+                ) {
+                  const srcB = b.el.currentSrc || b.el.getAttribute('src') || ''
+                  if (srcA !== srcB) return true
+                }
+              }
+            }
+            return false
+          }
+
+          let iterations = 0
+          while (++iterations <= 60) {
+            const imgs = getViewportImages()
+            const pending: HTMLImageElement[] = []
+
+            for (const { el } of imgs) {
+              if (!el.complete) {
+                if (el.loading === 'lazy') {
+                  el.loading = 'eager'
+                }
+                pending.push(el)
+              }
+            }
+
+            if (pending.length > 0) {
+              if (timeLeft() <= 0) return false
+              didWait = true
+              await new Promise<void>((resolve) => {
+                let remaining = pending.length
+                let settled = false
+                const finish = () => {
+                  if (settled) return
+                  settled = true
+                  clearTimeout(pendingTimer)
+                  resolve()
+                }
+                const pendingTimer = setTimeout(finish, timeLeft())
+                const onDone = (img: HTMLImageElement) => {
+                  const finalize = () => {
+                    remaining -= 1
+                    if (remaining <= 0) finish()
+                  }
+                  if (img.naturalWidth > 0 && typeof img.decode === 'function') {
+                    img.decode().then(finalize, finalize)
+                  } else {
+                    finalize()
+                  }
+                }
+
+                for (const img of pending) {
+                  if (img.complete) {
+                    onDone(img)
+                    continue
+                  }
+                  const handle = () => {
+                    img.removeEventListener('load', handle)
+                    img.removeEventListener('error', handle)
+                    onDone(img)
+                  }
+                  img.addEventListener('load', handle, { once: true })
+                  img.addEventListener('error', handle, { once: true })
+                }
+              })
               continue
             }
-            const handle = () => {
-              img.removeEventListener('load', handle)
-              img.removeEventListener('error', handle)
-              onDone(img)
+
+            if (hasOverlappingPlaceholder(imgs)) {
+              if (timeLeft() <= 0) return false
+              didWait = true
+              await new Promise<void>((resolve) => {
+                let settled = false
+                const finish = () => {
+                  if (settled) return
+                  settled = true
+                  clearTimeout(obsTimer)
+                  observer.disconnect()
+                  resolve()
+                }
+                const observer = new MutationObserver(() => {
+                  if (!hasOverlappingPlaceholder(getViewportImages())) finish()
+                })
+                observer.observe(document.documentElement, {
+                  subtree: true,
+                  childList: true,
+                  attributes: true,
+                  attributeFilter: ['src', 'srcset', 'style', 'class', 'hidden']
+                })
+                const obsTimer = setTimeout(finish, Math.min(100, timeLeft()))
+              })
+              continue
             }
-            img.addEventListener('load', handle, { once: true })
-            img.addEventListener('error', handle, { once: true })
+
+            break
           }
-        })
 
-        // Flush framework onLoad updates and compositor paint before capturing
-        await new Promise<void>((resolve) => {
-          const fallback = setTimeout(resolve, 100)
-          requestAnimationFrame(() =>
-            requestAnimationFrame(() => {
-              clearTimeout(fallback)
-              resolve()
+          if (didWait) {
+            // Flush framework onLoad updates and compositor paint before capturing
+            await new Promise<void>((resolve) => {
+              const fallback = setTimeout(resolve, 100)
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => {
+                  clearTimeout(fallback)
+                  resolve()
+                })
+              )
             })
-          )
+          }
+
+          return document.readyState === 'complete'
+        }, remainingMs)
+        .catch((error: unknown) => {
+          if (isContextDestroyedError(error)) {
+            navDestroyed = true
+            return false
+          }
+          return true
         })
-      }, maxWaitMs)
-      .catch(() => {})
 
-    const timeoutPromise = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, maxWaitMs + 250)
-      timer.unref()
+      const timeoutPromise = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), remainingMs + 250)
+        timer.unref()
+      })
+
+      ready = await Promise.race([evalPromise, timeoutPromise])
+    } catch {
+      return true
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+
+    if (!navDestroyed) return ready
+    if (maxWaitMs <= 0) return false
+
+    const pauseMs = Math.min(150, Math.max(0, deadlineAt - Date.now()))
+    if (pauseMs <= 0) return false
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, pauseMs)
+      t.unref()
     })
-
-    await Promise.race([waitPromise, timeoutPromise])
-  } catch {
-    // Best-effort readiness wait; ignore transient context/navigation teardown errors
-  } finally {
-    if (timer) clearTimeout(timer)
   }
+}
+
+function armStalledSubresourceGuard(
+  page: Page,
+  idleMs: number
+): { disarm: () => void; wasTriggered: () => boolean } {
+  const inFlight = new Set<HTTPRequest>()
+  let dclFired = false
+  let loadFired = false
+  let disarmed = false
+  let triggered = false
+  let timer: NodeJS.Timeout | undefined
+
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
+
+  const schedule = () => {
+    clearTimer()
+    if (disarmed || !dclFired || loadFired) return
+    if (inFlight.size === 0 || inFlight.size > 2) return
+    timer = setTimeout(() => {
+      if (disarmed || !dclFired || loadFired) return
+      if (inFlight.size === 0 || inFlight.size > 2) return
+      triggered = true
+      disarm()
+      void page
+        .createCDPSession()
+        .then((cdp) =>
+          cdp
+            .send('Page.stopLoading')
+            .catch(() => {})
+            .finally(() => cdp.detach().catch(() => {}))
+        )
+        .catch(() => {})
+    }, idleMs)
+    timer.unref()
+  }
+
+  const onDcl = () => {
+    dclFired = true
+    schedule()
+  }
+  const onLoad = () => {
+    loadFired = true
+    disarm()
+  }
+  const onFrameNavigated = (frame: Frame) => {
+    if (frame !== page.mainFrame()) return
+    dclFired = false
+    loadFired = false
+    clearTimer()
+  }
+  const onRequest = (req: HTTPRequest) => {
+    inFlight.add(req)
+    schedule()
+  }
+  const onResponse = () => {
+    schedule()
+  }
+  const onRequestDone = (req: HTTPRequest) => {
+    inFlight.delete(req)
+    schedule()
+  }
+
+  const disarm = () => {
+    if (disarmed) return
+    disarmed = true
+    clearTimer()
+    page.off('domcontentloaded', onDcl)
+    page.off('load', onLoad)
+    page.off('framenavigated', onFrameNavigated)
+    page.off('request', onRequest)
+    page.off('response', onResponse)
+    page.off('requestfinished', onRequestDone)
+    page.off('requestfailed', onRequestDone)
+  }
+
+  page.on('domcontentloaded', onDcl)
+  page.on('load', onLoad)
+  page.on('framenavigated', onFrameNavigated)
+  page.on('request', onRequest)
+  page.on('response', onResponse)
+  page.on('requestfinished', onRequestDone)
+  page.on('requestfailed', onRequestDone)
+
+  return { disarm, wasTriggered: () => triggered }
 }
 
 function extractHostname(rawUrl: string): string | null {
@@ -331,6 +563,9 @@ export class BrowserPool {
             let mainStatus: number | undefined
             let proxyBlocked = false
             let navFailureText: string | undefined
+            let navStartedAt = Date.now()
+            let stalledGuardTriggered = false
+            let mainFrameNavCount = 0
 
             const onResponse = (response: HTTPResponse) => {
               if (!response.request().isNavigationRequest() || response.frame() !== page.mainFrame()) {
@@ -340,6 +575,12 @@ export class BrowserPool {
                 proxyBlocked = true
               }
               mainStatus = response.status()
+            }
+
+            const onMainFrameNavigated = (frame: Frame) => {
+              if (frame === page.mainFrame()) {
+                mainFrameNavCount++
+              }
             }
 
             const onRequestFailed = (request: HTTPRequest) => {
@@ -395,23 +636,94 @@ export class BrowserPool {
 
             const wrappedGoto: BrowserlessGoto = Object.assign(
               async (targetPage: Page, gotoOpts: Record<string, unknown>): Promise<GotoResult> => {
-                const navStartedAt = Date.now()
+                navStartedAt = Date.now()
+                stalledGuardTriggered = false
                 targetPage.setDefaultNavigationTimeout(timeoutMs)
 
-                const result = await rawGoto(targetPage, {
-                  ...gotoOpts,
-                  timeout: gotoBudgetMs
-                })
+                const stalledGuard = armStalledSubresourceGuard(
+                  targetPage,
+                  STALLED_SUBRESOURCE_IDLE_MS
+                )
+                const disarmStalledGuard = () => {
+                  if (stalledGuard.wasTriggered()) stalledGuardTriggered = true
+                  stalledGuard.disarm()
+                }
+                const origWaitUntilAuto =
+                  typeof gotoOpts.waitUntilAuto === 'function'
+                    ? (gotoOpts.waitUntilAuto as (
+                        p: Page,
+                        ctx?: { response?: HTTPResponse; timeout?: number }
+                      ) => Promise<unknown>)
+                    : undefined
+
+                let ranAutoReady = false
+                const wrappedWaitUntilAuto = origWaitUntilAuto
+                  ? async (
+                      autoPage: Page,
+                      ctx?: { response?: HTTPResponse; timeout?: number }
+                    ) => {
+                      disarmStalledGuard()
+                      const status = ctx?.response?.status() ?? mainStatus
+                      if (proxyBlocked || !isCommittedHttpUrl(autoPage.url()) || !isRenderableStatus(status)) {
+                        return
+                      }
+                      ranAutoReady = true
+                      for (let pass = 0; pass < 2; pass++) {
+                        const elapsedMs = Date.now() - navStartedAt
+                        const remainingImageWaitMs =
+                          stalledGuardTriggered || elapsedMs >= timeoutMs - 500
+                            ? 0
+                            : Math.min(
+                                Math.max(0, timeoutMs + delayMs - elapsedMs),
+                                POST_LOAD_IMAGE_WAIT_MS
+                              )
+                        await waitForViewportImagesReady(autoPage, remainingImageWaitMs)
+                        const navBefore = mainFrameNavCount
+                        const autoBudget =
+                          elapsedMs >= timeoutMs - 500
+                            ? Math.min(ctx?.timeout ?? 1_500, 1_500)
+                            : ctx?.timeout
+                        await origWaitUntilAuto(autoPage, { ...ctx, timeout: autoBudget })
+
+                        // If a late client-side redirect (e.g. geo-redirect) happened during capture
+                        // or the viewport is still settling with budget left, wait and recapture once.
+                        const afterElapsedMs = Date.now() - navStartedAt
+                        if (
+                          pass === 1 ||
+                          stalledGuardTriggered ||
+                          afterElapsedMs >= timeoutMs - 500
+                        ) {
+                          break
+                        }
+                        if (mainFrameNavCount === navBefore && (await waitForViewportImagesReady(autoPage, 0))) {
+                          break
+                        }
+                      }
+                    }
+                  : undefined
+
+                let result: GotoResult
+                try {
+                  result = await rawGoto(targetPage, {
+                    ...gotoOpts,
+                    ...(wrappedWaitUntilAuto ? { waitUntilAuto: wrappedWaitUntilAuto } : {}),
+                    timeout: gotoBudgetMs
+                  })
+                } finally {
+                  disarmStalledGuard()
+                }
 
                 const finalStatus = result.response?.status() ?? mainStatus
                 const elapsedMs = Date.now() - navStartedAt
                 assertNavigationCommitted(targetPage, finalStatus, result.error, elapsedMs)
 
-                const remainingImageWaitMs = Math.min(
-                  Math.max(0, timeoutMs + delayMs - elapsedMs),
-                  POST_LOAD_IMAGE_WAIT_MS
-                )
-                await waitForPendingViewportImages(targetPage, remainingImageWaitMs)
+                if (!ranAutoReady) {
+                  const remainingImageWaitMs = Math.min(
+                    Math.max(0, timeoutMs + delayMs - elapsedMs),
+                    POST_LOAD_IMAGE_WAIT_MS
+                  )
+                  await waitForViewportImagesReady(targetPage, remainingImageWaitMs)
+                }
 
                 return result
               },
@@ -422,9 +734,19 @@ export class BrowserPool {
 
             page.on('response', onResponse)
             page.on('requestfailed', onRequestFailed)
+            page.on('framenavigated', onMainFrameNavigated)
 
             try {
-              const raw = await take(url, opts)
+              const raw = await take(url, {
+                ...opts,
+                isPageReady: async ({ page: readyPage, isWhite }: { page: Page; isWhite: boolean }) => {
+                  if (isWhite) return false
+                  if (stalledGuardTriggered || Date.now() - navStartedAt >= timeoutMs - 500) {
+                    return true
+                  }
+                  return waitForViewportImagesReady(readyPage, 0)
+                }
+              })
               const buffer = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
               return { buffer, mainStatus, proxyBlocked }
             } catch (error) {
@@ -446,6 +768,7 @@ export class BrowserPool {
             } finally {
               page.off('response', onResponse)
               page.off('requestfailed', onRequestFailed)
+              page.off('framenavigated', onMainFrameNavigated)
             }
           }
         },
@@ -461,7 +784,7 @@ export class BrowserPool {
         type: params.mime_type,
         adblock: true,
         animations: false,
-        waitUntil: 'networkidle2',
+        waitUntil: 'auto',
         codeScheme: false,
         timeout: timeoutMs
       }
