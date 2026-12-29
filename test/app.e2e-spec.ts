@@ -5,6 +5,7 @@ import https from 'node:https'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import type { FastifyInstance } from 'fastify'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createApp } from '../src/app.js'
@@ -18,6 +19,57 @@ function hasImageMagic(buf: Buffer, type: 'webp' | 'jpeg' | 'png'): boolean {
     return buf[0] === 0xff && buf[1] === 0xd8
   }
   return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+}
+
+function readPngPixel(buf: Buffer, x: number, y: number): [number, number, number] {
+  let offset = 8
+  let width = 0
+  let colorType = 0
+  const idatChunks: Buffer[] = []
+  while (offset + 8 <= buf.length) {
+    const length = buf.readUInt32BE(offset)
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii')
+    const data = buf.subarray(offset + 8, offset + 8 + length)
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0)
+      colorType = data[9]!
+    } else if (type === 'IDAT') {
+      idatChunks.push(data)
+    } else if (type === 'IEND') {
+      break
+    }
+    offset += 12 + length
+  }
+  const bpp = colorType === 6 ? 4 : 3
+  const stride = width * bpp
+  const raw = zlib.inflateSync(Buffer.concat(idatChunks))
+  const decoded = Buffer.alloc(raw.length)
+  for (let row = 0; row <= y; row++) {
+    const rowStart = row * (stride + 1)
+    const filter = raw[rowStart]!
+    const outRow = row * stride
+    const prevRow = (row - 1) * stride
+    for (let i = 0; i < stride; i++) {
+      const val = raw[rowStart + 1 + i]!
+      const a = i >= bpp ? decoded[outRow + i - bpp]! : 0
+      const b = row > 0 ? decoded[prevRow + i]! : 0
+      const c = row > 0 && i >= bpp ? decoded[prevRow + i - bpp]! : 0
+      let recon = val
+      if (filter === 1) recon = (val + a) & 0xff
+      else if (filter === 2) recon = (val + b) & 0xff
+      else if (filter === 3) recon = (val + ((a + b) >> 1)) & 0xff
+      else if (filter === 4) {
+        const p = a + b - c
+        const pa = Math.abs(p - a)
+        const pb = Math.abs(p - b)
+        const pc = Math.abs(p - c)
+        recon = (val + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 0xff
+      }
+      decoded[outRow + i] = recon
+    }
+  }
+  const idx = y * stride + x * bpp
+  return [decoded[idx]!, decoded[idx + 1]!, decoded[idx + 2]!]
 }
 
 describe('Screenshot API (HTTP contract & SSRF)', () => {
@@ -156,6 +208,56 @@ describe('Screenshot API (live browser rendering)', () => {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
         res.write(`<!doctype html><html><body style="margin:0;background:#7c2d12;color:#fff;padding:48px;font-family:sans-serif">
           <h1>Partial Streamed Page</h1><div style="height:300px;background:#ea580c"></div>`)
+        return
+      }
+      if (req.url === '/slowscript') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end(`<!doctype html><html><body style="margin:0;background:#1e293b;color:#fff;padding:48px;font-family:sans-serif">
+          <h1>Committed With Slow Async Script</h1><script async src="/slow-asset"></script></body></html>`)
+        return
+      }
+      if (req.url === '/delayed-swatch.svg') {
+        const timer = setTimeout(() => {
+          if (res.destroyed) return
+          res.writeHead(200, { 'content-type': 'image/svg+xml' })
+          res.end('<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="#dc2626"/></svg>')
+        }, 1_200)
+        res.on('close', () => clearTimeout(timer))
+        return
+      }
+      if (req.url === '/post-load-image') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end(`<!doctype html><html><body style="margin:0;background:#111827">
+          <div id="slot" style="width:300px;height:300px;background:#374151"></div>
+          <script>
+            window.addEventListener('load', () => {
+              setTimeout(() => {
+                const img = document.createElement('img')
+                img.width = 300
+                img.height = 300
+                img.src = '/delayed-swatch.svg'
+                document.getElementById('slot').appendChild(img)
+              }, 200)
+            })
+          </script></body></html>`)
+        return
+      }
+      if (req.url === '/etag-reload') {
+        if (req.headers['if-none-match'] === '"v1"') {
+          res.writeHead(304, { etag: '"v1"', 'cache-control': 'no-cache' })
+          res.end()
+          return
+        }
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'set-cookie': 'seen=1; Path=/',
+          etag: '"v1"',
+          'cache-control': 'no-cache'
+        })
+        res.end(`<!doctype html><html><body style="margin:0;background:#0f766e;color:#fff;padding:48px;font-family:sans-serif">
+          <h1>Revalidated Page</h1>
+          <script>if (!sessionStorage.getItem('reloaded')) { sessionStorage.setItem('reloaded', '1'); location.reload(); }</script>
+        </body></html>`)
         return
       }
       res.writeHead(200, { 'content-type': 'text/plain' })
@@ -323,4 +425,41 @@ describe('Screenshot API (live browser rendering)', () => {
       expect(hasImageMagic(res.rawPayload, 'webp')).toBe(true)
     }
   }, 20_000)
+
+  it('does not wait the full timeout when a single image or async script stalls', async () => {
+    for (const route of ['/slowimg', '/slowscript']) {
+      const started = Date.now()
+      const res = await app.inject({
+        method: 'GET',
+        url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}${route}`)}&width=640&height=480&mime_type=webp&timeout=15`
+      })
+      const elapsed = Date.now() - started
+      expect(res.statusCode, `expected 200 for ${route}`).toBe(200)
+      expect(hasImageMagic(res.rawPayload, 'webp')).toBe(true)
+      expect(elapsed, `expected ${route} to finish well under 15s timeout`).toBeLessThan(8_000)
+    }
+  }, 25_000)
+
+  it('waits for images inserted after load to finish painting before capture', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}/post-load-image`)}&width=400&height=400&mime_type=png&timeout=10`
+    })
+    expect(res.statusCode).toBe(200)
+    expect(hasImageMagic(res.rawPayload, 'png')).toBe(true)
+    const [r, g, b] = readPngPixel(res.rawPayload, 150, 150)
+    expect(r).toBeGreaterThan(180)
+    expect(g).toBeLessThan(70)
+    expect(b).toBeLessThan(70)
+  }, 15_000)
+
+  it('renders committed pages that revalidate with HTTP 304 on self-reload', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}/etag-reload`)}&width=640&height=480&mime_type=webp&timeout=10`
+    })
+    expect(res.statusCode).toBe(200)
+    expect(hasImageMagic(res.rawPayload, 'webp')).toBe(true)
+    expect(res.headers['cache-control']).toContain('s-maxage=')
+  }, 15_000)
 })

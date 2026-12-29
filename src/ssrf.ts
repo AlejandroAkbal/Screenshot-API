@@ -11,6 +11,8 @@ const DNS_CACHE_TTL_MS = 10_000
 const DNS_CACHE_MAX_ENTRIES = 512
 const BLOCK_LOG_TTL_MS = 10_000
 const CONNECT_ATTEMPT_TIMEOUT_MS = 3_000
+// Must exceed max capture timeout (60s) + max delay (5s) + post-navigation grace (5s)
+const UPSTREAM_IDLE_TIMEOUT_MS = 75_000
 
 export const PROXY_BLOCKED_HEADER = 'x-screenshot-proxy-blocked'
 
@@ -281,7 +283,7 @@ export async function createSafeProxy(options: {
       }
     )
 
-    upstream.setTimeout(30_000, () => {
+    upstream.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => {
       upstream.destroy(new Error('Upstream HTTP request timed out'))
     })
 
@@ -346,7 +348,7 @@ export async function createSafeProxy(options: {
       if (!upstream.destroyed) upstream.destroy()
     }
 
-    upstream.setTimeout(30_000, cleanup)
+    upstream.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, cleanup)
     upstream.on('error', () => {
       if (!clientSocket.destroyed && clientSocket.writable) {
         clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')

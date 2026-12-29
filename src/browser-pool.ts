@@ -50,6 +50,8 @@ const createBrowserless = require('browserless') as BrowserlessFactory
 const createScreenshot = require('@browserless/screenshot') as CreateScreenshotFactory
 const CONTEXT_DESTROY_TIMEOUT_MS = 5_000
 const POST_NAVIGATION_GRACE_MS = 5_000
+const POST_LOAD_IMAGE_WAIT_MS = 3_000
+const BROWSER_DEFAULT_TIMEOUT_MS = 75_000
 // @browserless/goto allocates timeout * (2/3) * (7/8) = 7/12 to navigation; scale so navigation gets the full requested timeout.
 const GOTO_TIMEOUT_DIVISOR = 7 / 12
 
@@ -85,7 +87,104 @@ function isCommittedHttpUrl(rawUrl: string): boolean {
 }
 
 function isRenderableStatus(status: number | undefined): status is number {
-  return status !== undefined && status >= 200 && status < 300 && status !== 204 && status !== 205
+  return (
+    status !== undefined &&
+    ((status >= 200 && status < 300 && status !== 204 && status !== 205) || status === 304)
+  )
+}
+
+async function waitForPendingViewportImages(page: Page, maxWaitMs: number): Promise<void> {
+  if (maxWaitMs <= 0) return
+
+  let timer: NodeJS.Timeout | undefined
+  try {
+    const waitPromise = page
+      .evaluate(async (budgetMs: number) => {
+        const viewW = window.innerWidth || document.documentElement.clientWidth
+        const viewH = window.innerHeight || document.documentElement.clientHeight
+        const pending: HTMLImageElement[] = []
+
+        for (const el of document.querySelectorAll('img:not([aria-hidden="true"])')) {
+          if (!(el instanceof HTMLImageElement)) continue
+          const rect = el.getBoundingClientRect()
+          if (rect.width < 16 || rect.height < 16) continue
+          if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= viewH || rect.left >= viewW) {
+            continue
+          }
+          const style = window.getComputedStyle(el)
+          if (style.display === 'none' || style.visibility === 'hidden') continue
+
+          if (!el.complete) {
+            if (el.loading === 'lazy') {
+              el.loading = 'eager'
+            }
+            pending.push(el)
+          }
+        }
+
+        if (pending.length === 0) return
+
+        await new Promise<void>((resolve) => {
+          let remaining = pending.length
+          let settled = false
+          const finish = () => {
+            if (settled) return
+            settled = true
+            clearTimeout(deadline)
+            resolve()
+          }
+          const deadline = setTimeout(finish, budgetMs)
+          const onDone = (img: HTMLImageElement) => {
+            const finalize = () => {
+              remaining -= 1
+              if (remaining <= 0) finish()
+            }
+            if (img.naturalWidth > 0 && typeof img.decode === 'function') {
+              img.decode().then(finalize, finalize)
+            } else {
+              finalize()
+            }
+          }
+
+          for (const img of pending) {
+            if (img.complete) {
+              onDone(img)
+              continue
+            }
+            const handle = () => {
+              img.removeEventListener('load', handle)
+              img.removeEventListener('error', handle)
+              onDone(img)
+            }
+            img.addEventListener('load', handle, { once: true })
+            img.addEventListener('error', handle, { once: true })
+          }
+        })
+
+        // Flush framework onLoad updates and compositor paint before capturing
+        await new Promise<void>((resolve) => {
+          const fallback = setTimeout(resolve, 100)
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() => {
+              clearTimeout(fallback)
+              resolve()
+            })
+          )
+        })
+      }, maxWaitMs)
+      .catch(() => {})
+
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, maxWaitMs + 250)
+      timer.unref()
+    })
+
+    await Promise.race([waitPromise, timeoutPromise])
+  } catch {
+    // Best-effort readiness wait; ignore transient context/navigation teardown errors
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 function extractHostname(rawUrl: string): string | null {
@@ -137,7 +236,7 @@ export class BrowserPool {
     const instance = createBrowserless({
       executablePath: this.options.executablePath,
       args,
-      timeout: 70_000
+      timeout: BROWSER_DEFAULT_TIMEOUT_MS
     })
 
     return { instance, active: 0, completed: 0, retiring: false }
@@ -268,7 +367,7 @@ export class BrowserPool {
               }
 
               const committed = isCommittedHttpUrl(targetPage.url())
-              const timedOut = isTimeoutError(navError) || elapsedMs >= timeoutMs - 250
+              const timedOut = isTimeoutError(navError) || elapsedMs - delayMs >= timeoutMs - 250
 
               if (committed && isRenderableStatus(status)) {
                 if (navError && !timedOut) {
@@ -296,30 +395,24 @@ export class BrowserPool {
 
             const wrappedGoto: BrowserlessGoto = Object.assign(
               async (targetPage: Page, gotoOpts: Record<string, unknown>): Promise<GotoResult> => {
-                const origWaitUntilAuto = gotoOpts.waitUntilAuto as
-                  | ((p: Page, info?: { response?: HTTPResponse; timeout?: number }) => Promise<unknown>)
-                  | undefined
-
                 const navStartedAt = Date.now()
                 targetPage.setDefaultNavigationTimeout(timeoutMs)
 
                 const result = await rawGoto(targetPage, {
                   ...gotoOpts,
-                  timeout: gotoBudgetMs,
-                  waitUntilAuto: origWaitUntilAuto
-                    ? async (p: Page, info?: { response?: HTTPResponse; timeout?: number }) => {
-                        const responseStatus = info?.response?.status() ?? mainStatus
-                        assertNavigationCommitted(p, responseStatus, undefined, Date.now() - navStartedAt)
-                        await origWaitUntilAuto(p, {
-                          ...info,
-                          timeout: Math.min(info?.timeout ?? timeoutMs, timeoutMs)
-                        })
-                      }
-                    : undefined
+                  timeout: gotoBudgetMs
                 })
 
                 const finalStatus = result.response?.status() ?? mainStatus
-                assertNavigationCommitted(targetPage, finalStatus, result.error, Date.now() - navStartedAt)
+                const elapsedMs = Date.now() - navStartedAt
+                assertNavigationCommitted(targetPage, finalStatus, result.error, elapsedMs)
+
+                const remainingImageWaitMs = Math.min(
+                  Math.max(0, timeoutMs + delayMs - elapsedMs),
+                  POST_LOAD_IMAGE_WAIT_MS
+                )
+                await waitForPendingViewportImages(targetPage, remainingImageWaitMs)
+
                 return result
               },
               rawGoto
@@ -368,7 +461,7 @@ export class BrowserPool {
         type: params.mime_type,
         adblock: true,
         animations: false,
-        waitUntil: 'auto',
+        waitUntil: 'networkidle2',
         codeScheme: false,
         timeout: timeoutMs
       }

@@ -288,4 +288,47 @@ describe('SafeProxy', () => {
       await new Promise<void>((resolve) => okServer.close(() => resolve()))
     }
   }, 15_000)
+
+  it('keeps idle upstream connections open past 30s to support up to 60s capture timeouts', async () => {
+    const slowUpstream = http.createServer((_req, res) => {
+      const timer = setTimeout(() => {
+        if (res.destroyed) return
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end('slow-31s-ok')
+      }, 31_000)
+      res.on('close', () => clearTimeout(timer))
+    })
+    await new Promise<void>((resolve) => slowUpstream.listen(0, '127.0.0.1', resolve))
+    const slowPort = (slowUpstream.address() as net.AddressInfo).port
+
+    try {
+      proxy = await createSafeProxy({ allowPrivateTargets: true })
+      const proxyUrl = new URL(proxy.url)
+
+      const body = await new Promise<string>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: proxyUrl.hostname,
+            port: Number(proxyUrl.port),
+            method: 'GET',
+            path: `http://127.0.0.1:${slowPort}/slow`,
+            headers: { host: `127.0.0.1:${slowPort}` }
+          },
+          (res) => {
+            let text = ''
+            res.on('data', (chunk) => {
+              text += chunk.toString('utf8')
+            })
+            res.on('end', () => resolve(text))
+          }
+        )
+        req.on('error', reject)
+        req.end()
+      })
+
+      expect(body).toBe('slow-31s-ok')
+    } finally {
+      await new Promise<void>((resolve) => slowUpstream.close(() => resolve()))
+    }
+  }, 45_000)
 })
