@@ -265,6 +265,16 @@ export async function createSafeProxy(options: {
   }
 
   const server = http.createServer(async (req, res) => {
+    let upstream: http.ClientRequest | null = null
+    const destroyUpstream = () => {
+      if (upstream && !upstream.destroyed) upstream.destroy()
+    }
+    req.on('error', destroyUpstream)
+    res.on('error', destroyUpstream)
+    res.on('close', () => {
+      if (!res.writableEnded) destroyUpstream()
+    })
+
     if (!req.url) {
       res.writeHead(400).end('Bad Request')
       return
@@ -293,6 +303,7 @@ export async function createSafeProxy(options: {
     try {
       addresses = await resolver.resolveAll(targetUrl.hostname, allowPrivate)
     } catch (error) {
+      if (closed || res.destroyed) return
       if (error instanceof SsrfError) {
         markBlocked(targetUrl.hostname)
         res.writeHead(403, { [PROXY_BLOCKED_HEADER]: '1' }).end('Forbidden')
@@ -302,12 +313,14 @@ export async function createSafeProxy(options: {
       return
     }
 
+    if (closed || req.destroyed || res.destroyed) return
+
     const headers: http.OutgoingHttpHeaders = { ...req.headers }
     delete headers['proxy-connection']
     delete headers['proxy-authorization']
     headers.host = targetUrl.host
 
-    const upstream = http.request(
+    const upstreamReq = http.request(
       {
         hostname: targetUrl.hostname,
         lookup: pinnedLookup(addresses),
@@ -332,32 +345,47 @@ export async function createSafeProxy(options: {
       }
     )
 
-    upstream.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => {
-      upstream.destroy(new Error('Upstream HTTP request timed out'))
+    upstream = upstreamReq
+    upstreamReq.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => {
+      upstreamReq.destroy(new Error('Upstream HTTP request timed out'))
     })
 
-    upstream.on('error', () => {
-      if (!res.headersSent) res.writeHead(502).end('Bad Gateway')
+    upstreamReq.on('error', () => {
+      if (!res.destroyed && !res.headersSent) res.writeHead(502).end('Bad Gateway')
       else if (!res.destroyed) res.destroy()
     })
 
-    res.on('close', () => {
-      if (!res.writableEnded && !upstream.destroyed) upstream.destroy()
-    })
-    req.on('error', () => upstream.destroy())
-    req.pipe(upstream)
+    req.pipe(upstreamReq)
   })
 
   server.on('connect', async (req, clientSocket, head) => {
+    let upstream: net.Socket | null = null
+    const cleanup = () => {
+      if (!clientSocket.destroyed) clientSocket.destroy()
+      if (upstream && !upstream.destroyed) upstream.destroy()
+    }
+    const endClient = (response: string) => {
+      if (!clientSocket.destroyed && clientSocket.writable) {
+        clientSocket.end(response)
+      } else if (!clientSocket.destroyed) {
+        clientSocket.destroy()
+      }
+    }
+
+    clientSocket.on('error', cleanup)
+    clientSocket.on('close', () => {
+      if (upstream && !upstream.destroyed) upstream.destroy()
+    })
+
     if (closed) {
-      clientSocket.destroy()
+      cleanup()
       return
     }
     trackTunnelSocket(clientSocket)
 
     const parsed = req.url ? parseConnectTarget(req.url) : null
     if (!parsed) {
-      clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+      endClient('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
       return
     }
 
@@ -367,22 +395,22 @@ export async function createSafeProxy(options: {
     } catch (error) {
       if (error instanceof SsrfError) {
         markBlocked(parsed.host)
-        clientSocket.end(
+        endClient(
           `HTTP/1.1 403 Forbidden\r\n${PROXY_BLOCKED_HEADER}: 1\r\nConnection: close\r\n\r\n`
         )
         return
       }
-      clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+      endClient('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
       return
     }
 
     if (closed || clientSocket.destroyed) {
-      if (!clientSocket.destroyed) clientSocket.destroy()
+      cleanup()
       return
     }
 
     if (clientSocket instanceof net.Socket) clientSocket.setNoDelay(true)
-    const upstream = net.connect({
+    const upstreamSocket = net.connect({
       host: parsed.host,
       port: parsed.port,
       lookup: pinnedLookup(addresses),
@@ -390,37 +418,32 @@ export async function createSafeProxy(options: {
       autoSelectFamilyAttemptTimeout: CONNECT_ATTEMPT_TIMEOUT_MS,
       noDelay: true
     })
-    trackTunnelSocket(upstream)
+    upstream = upstreamSocket
+    trackTunnelSocket(upstreamSocket)
 
-    const cleanup = () => {
-      if (!clientSocket.destroyed) clientSocket.destroy()
-      if (!upstream.destroyed) upstream.destroy()
-    }
-
-    upstream.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, cleanup)
-    upstream.on('error', () => {
-      if (!clientSocket.destroyed && clientSocket.writable) {
-        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+    let established = false
+    upstreamSocket.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, cleanup)
+    upstreamSocket.on('error', () => {
+      if (!established) {
+        endClient('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
       }
-      cleanup()
+      if (!upstreamSocket.destroyed) upstreamSocket.destroy()
+      if (established) cleanup()
     })
-    clientSocket.on('error', cleanup)
-    clientSocket.on('close', () => {
-      if (!upstream.destroyed) upstream.destroy()
-    })
-    upstream.on('close', () => {
-      if (!clientSocket.destroyed) clientSocket.destroy()
+    upstreamSocket.on('close', () => {
+      if (!clientSocket.destroyed && !clientSocket.writableEnded) clientSocket.destroy()
     })
 
-    upstream.on('connect', () => {
+    upstreamSocket.on('connect', () => {
       if (clientSocket.destroyed) {
-        upstream.destroy()
+        upstreamSocket.destroy()
         return
       }
+      established = true
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-      if (head.length > 0) upstream.write(head)
-      upstream.pipe(clientSocket)
-      clientSocket.pipe(upstream)
+      if (head.length > 0) upstreamSocket.write(head)
+      upstreamSocket.pipe(clientSocket)
+      clientSocket.pipe(upstreamSocket)
     })
   })
 

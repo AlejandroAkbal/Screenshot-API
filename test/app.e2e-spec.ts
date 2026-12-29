@@ -248,7 +248,7 @@ describe('Screenshot API (live browser rendering)', () => {
         res.end('<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="#808080"/></svg>')
         return
       }
-      if (req.url === '/real-photo.svg') {
+      if (new URL(req.url ?? '/', 'http://fixture').pathname === '/real-photo.svg') {
         res.writeHead(200, { 'content-type': 'image/svg+xml' })
         res.end('<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="#dc2626"/></svg>')
         return
@@ -606,11 +606,15 @@ describe('Screenshot API (live browser rendering)', () => {
     const started = Date.now()
     const res = await app.inject({
       method: 'GET',
-      url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}/stacked-photos`)}&width=400&height=400&mime_type=webp&timeout=8`
+      url: `/v1/capture?url=${encodeURIComponent(`${fixtureOrigin}/stacked-photos`)}&width=400&height=400&mime_type=png&timeout=8`
     })
     const elapsed = Date.now() - started
     expect(res.statusCode).toBe(200)
-    expect(hasImageMagic(res.rawPayload, 'webp')).toBe(true)
+    expect(hasImageMagic(res.rawPayload, 'png')).toBe(true)
+    const [r, g, b] = readPngPixel(res.rawPayload, 150, 150)
+    expect(r).toBeGreaterThan(180)
+    expect(g).toBeLessThan(70)
+    expect(b).toBeLessThan(70)
     expect(elapsed).toBeLessThan(3_500)
   }, 15_000)
 

@@ -430,4 +430,76 @@ describe('SafeProxy', () => {
     const resolved = await slowResolver.resolveAll('slow-dns.example', false)
     expect(resolved).toEqual([{ address: '93.184.216.34', family: 4 }])
   })
+
+  it('survives a client TCP reset during slow DNS in CONNECT and HTTP handlers without crashing', async () => {
+    let lookupStarted: (() => void) | undefined
+    let releaseLookup: (() => void) | undefined
+    let lookupCalls = 0
+    const slowResolver = new PublicDnsResolver(async (hostname) => {
+      lookupCalls++
+      if (hostname === 'slow.example.com') {
+        lookupStarted?.()
+        await new Promise<void>((resolve) => {
+          releaseLookup = resolve
+        })
+      }
+      return [{ address: '93.184.216.34', family: 4 }]
+    })
+
+    proxy = await createSafeProxy({ allowPrivateTargets: false, resolver: slowResolver })
+    const proxyUrl = new URL(proxy.url)
+
+    const waitForLookup = new Promise<void>((resolve) => {
+      lookupStarted = resolve
+    })
+
+    // Open a CONNECT tunnel and hard-reset the client socket while DNS is still in flight
+    const connectClient = net.connect(Number(proxyUrl.port), proxyUrl.hostname)
+    connectClient.on('error', () => {})
+    await new Promise<void>((resolve) => connectClient.once('connect', resolve))
+    connectClient.write('CONNECT slow.example.com:443 HTTP/1.1\r\nHost: slow.example.com:443\r\n\r\n')
+    await waitForLookup
+    connectClient.resetAndDestroy()
+
+    // Also test a client TCP reset on an early-rejected CONNECT request
+    const blockedClient = net.connect(Number(proxyUrl.port), proxyUrl.hostname)
+    blockedClient.on('error', () => {})
+    await new Promise<void>((resolve) => blockedClient.once('connect', resolve))
+    blockedClient.write('CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n')
+    blockedClient.resetAndDestroy()
+
+    // Also test a client TCP reset during slow DNS on plain HTTP proxy requests
+    const httpClient = net.connect(Number(proxyUrl.port), proxyUrl.hostname)
+    httpClient.on('error', () => {})
+    await new Promise<void>((resolve) => httpClient.once('connect', resolve))
+    httpClient.write('GET http://slow.example.com/ HTTP/1.1\r\nHost: slow.example.com\r\n\r\n')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    httpClient.resetAndDestroy()
+
+    // Release DNS lookup after all resets and confirm proxy stays alive for subsequent requests
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    releaseLookup?.()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    expect(lookupCalls).toBeGreaterThanOrEqual(1)
+
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: proxyUrl.hostname,
+          port: Number(proxyUrl.port),
+          method: 'GET',
+          path: 'http://127.0.0.1:80/',
+          headers: { host: '127.0.0.1:80' }
+        },
+        (res) => {
+          res.resume()
+          resolve(res.statusCode ?? 0)
+        }
+      )
+      req.on('error', reject)
+      req.end()
+    })
+    expect(status).toBe(403)
+  })
 })

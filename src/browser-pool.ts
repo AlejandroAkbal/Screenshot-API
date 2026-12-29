@@ -370,10 +370,11 @@ async function waitForViewportImagesReady(page: Page, maxWaitMs: number): Promis
   }
 }
 
-async function stopPageLoading(page: Page): Promise<void> {
+async function stopPageLoading(page: Page, shouldStop?: () => boolean): Promise<void> {
   let cdp: CDPSession | undefined
   try {
     cdp = await page.createCDPSession()
+    if (shouldStop && !shouldStop()) return
     await cdp.send('Page.stopLoading')
   } catch {
     // Ignore if page closed or already stopped
@@ -790,10 +791,11 @@ export class BrowserPool {
                                 )
                               )
                         if (remainingImageWaitMs > 0) {
+                          const navBeforeImageWait = mainFrameNavCount
                           const ready = await waitForViewportImagesReady(autoPage, remainingImageWaitMs)
                           if (!ready) {
                             imageWaitTimedOut = true
-                            await stopPageLoading(autoPage)
+                            await stopPageLoading(autoPage, () => mainFrameNavCount === navBeforeImageWait)
                           }
                         }
                         settledNavCount = mainFrameNavCount
