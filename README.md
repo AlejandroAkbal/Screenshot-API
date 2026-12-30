@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/art/icon-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/art/icon-light.svg" />
-    <img src=".github/art/icon-light.svg" alt="Screenshot API logo" width="72" height="72" />
+    <img src=".github/art/icon-light.svg" alt="Screenshot API logo" width="84" height="84" />
   </picture>
 </p>
 

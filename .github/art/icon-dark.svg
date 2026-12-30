@@ -1,10 +1,79 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect x="4" y="10" width="56" height="44" rx="10" fill="#1E293B" stroke="#475569" stroke-width="2.5"/>
-  <path d="M5.25 22H58.75" stroke="#475569" stroke-width="2.5"/>
-  <circle cx="14" cy="16" r="2.25" fill="#F87171"/>
-  <circle cx="22" cy="16" r="2.25" fill="#FBBF24"/>
-  <circle cx="30" cy="16" r="2.25" fill="#34D399"/>
-  <rect x="20" y="29" width="24" height="17" rx="4" stroke="#38BDF8" stroke-width="2.5"/>
-  <circle cx="32" cy="37.5" r="4.5" fill="#38BDF8"/>
-  <path d="M27.5 29L29.5 26H34.5L36.5 29" stroke="#38BDF8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="sa-chassis-dark" x1="64" y1="6" x2="64" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAF7F0"/>
+      <stop offset="50%" stop-color="#EFEAE0"/>
+      <stop offset="100%" stop-color="#DDD6C7"/>
+    </linearGradient>
+    <linearGradient id="sa-rim-dark" x1="64" y1="6" x2="64" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#BEB6A6"/>
+    </linearGradient>
+    <radialGradient id="sa-core-dark" cx="36%" cy="30%" r="72%">
+      <stop offset="0%" stop-color="#384860"/>
+      <stop offset="48%" stop-color="#141822"/>
+      <stop offset="100%" stop-color="#07080B"/>
+    </radialGradient>
+    <radialGradient id="sa-glass-coat-dark" cx="30%" cy="24%" r="68%">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.22"/>
+      <stop offset="42%" stop-color="#A78BFA" stop-opacity="0.09"/>
+      <stop offset="72%" stop-color="#FF5A36" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sa-pip-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF6A4A"/>
+      <stop offset="100%" stop-color="#D93212"/>
+    </linearGradient>
+    <clipPath id="sa-iris-clip-dark">
+      <circle cx="64" cy="64" r="24.6"/>
+    </clipPath>
+  </defs>
+
+  <!-- Sculpted Leica-style squircle chassis -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#sa-chassis-dark)" stroke="url(#sa-rim-dark)" stroke-width="2.2"/>
+  <rect x="8.5" y="8.5" width="111" height="111" rx="25.8" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="1"/>
+
+  <!-- Precision optical viewfinder brackets -->
+  <g stroke="#191816" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M23.5 41V29C23.5 25.9624 25.9624 23.5 29 23.5H41"/>
+    <path d="M87 23.5H99C102.038 23.5 104.5 25.9624 104.5 29V41"/>
+    <path d="M23.5 87V99C23.5 102.038 25.9624 104.5 29 104.5H41"/>
+    <path d="M87 104.5H99C102.038 104.5 104.5 102.038 104.5 99V87"/>
+  </g>
+
+  <!-- Machined optical lens barrel -->
+  <circle cx="64" cy="64" r="32" fill="#1A1917" stroke="#47433D" stroke-width="2"/>
+  <circle cx="64" cy="64" r="27.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1"/>
+  <circle cx="64" cy="64" r="24.8" fill="#101010"/>
+
+  <!-- Solid 6-blade mechanical shutter iris -->
+  <g clip-path="url(#sa-iris-clip-dark)">
+    <path d="M 64 38.5 A 25.5 25.5 0 0 1 86.1 51.25 L 70.2 55.6 A 11 11 0 0 0 58.2 54.6 Z" fill="#2B2A28" stroke="#0E0E0D" stroke-width="1.5" stroke-linejoin="round" transform="rotate(0 64 64)"/>
+    <path d="M 64 38.5 A 25.5 25.5 0 0 1 86.1 51.25 L 70.2 55.6 A 11 11 0 0 0 58.2 54.6 Z" fill="#232220" stroke="#0E0E0D" stroke-width="1.5" stroke-linejoin="round" transform="rotate(60 64 64)"/>
+    <path d="M 64 38.5 A 25.5 25.5 0 0 1 86.1 51.25 L 70.2 55.6 A 11 11 0 0 0 58.2 54.6 Z" fill="#2E2C29" stroke="#0E0E0D" stroke-width="1.5" stroke-linejoin="round" transform="rotate(120 64 64)"/>
+    <path d="M 64 38.5 A 25.5 25.5 0 0 1 86.1 51.25 L 70.2 55.6 A 11 11 0 0 0 58.2 54.6 Z" fill="#21201E" stroke="#0E0E0D" stroke-width="1.5" stroke-linejoin="round" transform="rotate(180 64 64)"/>
+    <path d="M 64 38.5 A 25.5 25.5 0 0 1 86.1 51.25 L 70.2 55.6 A 11 11 0 0 0 58.2 54.6 Z" fill="#292825" stroke="#0E0E0D" stroke-width="1.5" stroke-linejoin="round" transform="rotate(240 64 64)"/>
+    <path d="M 64 38.5 A 25.5 25.5 0 0 1 86.1 51.25 L 70.2 55.6 A 11 11 0 0 0 58.2 54.6 Z" fill="#242321" stroke="#0E0E0D" stroke-width="1.5" stroke-linejoin="round" transform="rotate(300 64 64)"/>
+    <path d="M 84.5 52.1 L 70.4 56.0" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="0.9" stroke-linecap="round" transform="rotate(0 64 64)"/>
+    <path d="M 84.5 52.1 L 70.4 56.0" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="0.9" stroke-linecap="round" transform="rotate(60 64 64)"/>
+    <path d="M 84.5 52.1 L 70.4 56.0" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="0.9" stroke-linecap="round" transform="rotate(120 64 64)"/>
+    <path d="M 84.5 52.1 L 70.4 56.0" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="0.9" stroke-linecap="round" transform="rotate(180 64 64)"/>
+    <path d="M 84.5 52.1 L 70.4 56.0" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="0.9" stroke-linecap="round" transform="rotate(240 64 64)"/>
+    <path d="M 84.5 52.1 L 70.4 56.0" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="0.9" stroke-linecap="round" transform="rotate(300 64 64)"/>
+    <circle cx="64" cy="64" r="24.8" fill="url(#sa-glass-coat-dark)"/>
+  </g>
+
+  <!-- Deep sapphire optical element + subtle highlight -->
+  <circle cx="64" cy="64" r="11.2" fill="url(#sa-core-dark)" stroke="#090909" stroke-width="1.6"/>
+  <circle cx="64" cy="64" r="10.4" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="0.9"/>
+  <circle cx="60.4" cy="60.2" r="3.1" fill="#FFFFFF" fill-opacity="0.65"/>
+  <circle cx="68.2" cy="68.4" r="1.5" fill="#FF6A4A" fill-opacity="0.7"/>
+
+  <!-- Outer convex glass lens reflection arc -->
+  <path d="M44.5 52A22.5 22.5 0 0 1 74.5 43.8" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-opacity="0.48"/>
+  <circle cx="42.6" cy="57.4" r="1.3" fill="#FFFFFF" fill-opacity="0.38"/>
+
+  <!-- Signature Leica signal-vermilion tally dot -->
+  <circle cx="95.5" cy="32.5" r="4.6" fill="url(#sa-pip-dark)"/>
+  <circle cx="94.1" cy="31.1" r="1.3" fill="#FFF5F2" fill-opacity="0.85"/>
 </svg>
