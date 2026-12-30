@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/art/icon.png" alt="Screenshot API mascot" width="108" height="108" />
+  <img src=".github/art/icon.png" alt="Screenshot API icon" width="96" height="96" />
 </p>
 
 <h1 align="center">Screenshot API</h1>
