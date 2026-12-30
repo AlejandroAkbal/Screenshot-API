@@ -1,70 +1,48 @@
 {
   "name": "screenshot-api",
-  "version": "0.0.1",
-  "description": "",
-  "author": "",
+  "version": "2.0.0",
+  "description": "Fast self-hosted website screenshot API with built-in ad, tracker, and cookie-banner blocking.",
+  "author": "Alejandro Akbal",
   "private": true,
+  "type": "module",
   "license": "AGPL-3.0",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "build": "nest build",
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
-    "start": "node dist/main",
-    "start:dev": "nest start --watch",
-    "start:debug": "nest start --debug --watch",
-    "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
-    "test": "vitest run --config ./vitest.config.e2e.ts",
-    "test:watch": "vitest --config ./vitest.config.e2e.ts",
-    "test:debug": "vitest --inspect-brk --no-file-parallelism --config ./vitest.config.e2e.ts",
-    "test:e2e": "vitest run --config ./vitest.config.e2e.ts"
+    "start": "node dist/main.js",
+    "start:dev": "tsx watch src/main.ts",
+    "lint": "eslint \"src/**/*.ts\" \"test/**/*.ts\"",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "vitest run"
   },
   "dependencies": {
-    "@fastify/compress": "^8.3.1",
-    "@fastify/helmet": "^13.0.2",
-    "@fastify/static": "^9.0.0",
-    "@nestjs/common": "^11.1.14",
-    "@nestjs/config": "^4.0.3",
-    "@nestjs/core": "^11.1.14",
-    "@nestjs/platform-express": "^11.1.14",
-    "@nestjs/platform-fastify": "^11.1.14",
-    "capture-website": "^5.1.0",
-    "class-transformer": "^0.5.1",
-    "class-validator": "^0.14.3",
-    "fastify": "^5.7.4",
-    "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.2"
+    "@browserless/screenshot": "17.5.3",
+    "@fastify/cors": "^11.4.3",
+    "@fastify/helmet": "^13.2.1",
+    "@fastify/static": "^11.0.0",
+    "browserless": "17.5.3",
+    "fastify": "^5.12.10",
+    "ipaddr.js": "^2.5.0",
+    "p-limit": "^7.3.3",
+    "puppeteer": "26.3.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@eslint/eslintrc": "^3.3.3",
     "@eslint/js": "^10.0.1",
-    "@nestjs/cli": "^11.0.16",
-    "@nestjs/schematics": "^11.0.9",
-    "@nestjs/testing": "^11.1.14",
-    "@swc/cli": "^0.8.0",
-    "@swc/core": "^1.15.11",
-    "@types/express": "^5.0.6",
-    "@types/node": "^24",
-    "@types/supertest": "^6.0.3",
-    "@typescript-eslint/eslint-plugin": "^8.56.0",
-    "@typescript-eslint/parser": "^8.56.0",
+    "@types/node": "^24.0.0",
     "eslint": "^10.0.1",
     "eslint-config-prettier": "^10.1.8",
-    "eslint-plugin-prettier": "^5.5.5",
     "globals": "^17.3.0",
     "prettier": "^3.8.1",
-    "source-map-support": "^0.5.21",
-    "supertest": "^7.2.2",
-    "ts-node": "^10.9.2",
-    "tsconfig-paths": "^4.2.0",
+    "tsx": "4.23.16",
     "typescript": "^5.9.3",
-    "unplugin-swc": "^1.5.9",
+    "typescript-eslint": "^8.56.0",
     "vitest": "^4.0.18"
   },
-  "pnpm": {
-    "overrides": {
-      "fastify": "^5.7.4"
-    }
-  }
+  "packageManager": "pnpm@12.31.0"
 }
