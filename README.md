@@ -161,7 +161,7 @@ Error responses return JSON (`{ "statusCode", "error", "message" }`) with `Cache
 | :--- | :--- | :--- |
 | `400` | `ValidationError` / `SsrfError` | Invalid query parameter, unknown field, or disallowed private/internal target |
 | `502` | `UpstreamHttpError` / `UpstreamNavigationError` | Target returned HTTP `>= 400` (or non-renderable `204`/`205`) or failed DNS/navigation |
-| `504` | `CaptureTimeoutError` | Target exceeded `timeout` seconds |
+| `504` | `CaptureTimeoutError` | Main navigation timed out before the page committed (if the document already committed with a renderable status, the capture may still return `200` with stalled subresources omitted) |
 | `500` | `InternalServerError` | Unexpected capture failure |
 
 ### `GET /v1/status`
@@ -203,7 +203,7 @@ Copy `.env.example` to `.env` for local runs, or pass environment variables to D
 | `MAX_CONCURRENCY` | `4` | `1` to `16` | Maximum simultaneous Chromium tabs |
 | `MAX_REQUESTS_PER_BROWSER` | `100` | `10` to `10000` | Captures before warm-swapping Chromium |
 | `CACHE_CONTROL` | `public, max-age=43200, s-maxage=604800, stale-while-revalidate=86400` | HTTP header string | `Cache-Control` header on `200` captures |
-| `PUPPETEER_EXECUTABLE_PATH` | System Chromium (`/usr/bin/chromium` in Docker) | File path | Path to Chromium binary |
+| `PUPPETEER_EXECUTABLE_PATH` | Unset locally (Puppeteer Chrome); `/usr/bin/chromium` in Docker | File path | Path to Chromium binary |
 
 ## Development
 
