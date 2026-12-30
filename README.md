@@ -1,15 +1,12 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/art/icon-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/art/icon-light.svg" />
-    <img src=".github/art/icon-light.svg" alt="Screenshot API logo" width="84" height="84" />
-  </picture>
+  <img src=".github/art/icon.png" alt="Screenshot API mascot" width="108" height="108" />
 </p>
 
 <h1 align="center">Screenshot API</h1>
 
 <p align="center">
-  Self-hosted website screenshot API in Docker (<code>ghcr.io/alejandroakbal/screenshot-api:latest</code>). Captures clean PNG, JPEG, and WebP previews 1.3x to 2.4x faster than cold-browser setups, with built-in ad blocking, automatic cookie-banner opt-out, warm Chromium pooling, and SSRF protection.
+  <strong>Turn any public URL into a clean screenshot &mdash; without ads, cookie popups, or per-screenshot fees.</strong><br />
+  Self-hosted Docker API (<code>ghcr.io/alejandroakbal/screenshot-api:latest</code>) serving WebP, PNG, and JPEG previews 1.3x to 2.4x faster than cold-browser setups, with built-in ad blocking, automatic cookie-wall opt-out, warm Chromium pooling, and SSRF protection.
 </p>
 
 <p align="center">
@@ -41,7 +38,7 @@
   </picture>
 </p>
 
-Both columns above were captured with the same Debian Chromium binary at `1024x640` (`scale=2`). Raw headless Chromium captures dimmed consent modals, floating privacy icons, and empty ad slots. Screenshot API removes them automatically before taking the screenshot.
+Same Debian Chromium binary, same `1024x640` (`@2x`) viewport. Stock headless Chromium captures dimmed cookie modals, floating privacy icons, and empty ad slots. Screenshot API clears them automatically before taking the shot.
 
 ## Quick start with Docker
 
@@ -89,7 +86,7 @@ docker run --init -p 3000:3000 screenshot-api
 
 ## Self-hosted alternative to ScreenshotOne, Urlbox, Microlink, and Browserless
 
-Most clean-preview features (ad blocking, cookie-banner opt-out, warm browser pooling, and SSRF protection) are either billed per render in hosted SaaS APIs or restricted to paid enterprise tiers.
+Hosted screenshot APIs bill per render for ad blocking and cookie dismissal, while general browser containers leave cleanup and SSRF hardening up to you. Screenshot API ships all four enabled by default.
 
 | Tool | License / Pricing | Self-hosted Docker | Ad & tracker blocking | Cookie-banner opt-out | Warm browser pool | Built-in SSRF proxy |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
